@@ -1,0 +1,133 @@
+# Jarvis permission policy.
+#
+# This file is the whole ground truth for what the assistant may touch.
+# Nothing is granted implicitly: unmatched tools fall to `never`, and paths
+# outside the roots below are denied before any tool sees them.
+#
+# After editing:  jarvis status        (shows the effective policy)
+#                 jarvis check <tool> <path>
+
+[roots]
+# Read + write. Declare narrowly; you can always add another.
+allow = [
+    "~/Jarvis",
+]
+
+# Readable, never writable — not even at confirm tier.
+read_only = []
+
+[deny]
+# Merged with the built-in credential list in config.py, never replaces it.
+# Matched case-folded against path components.
+patterns = []
+
+[audit]
+path = "~/Jarvis/audit.jsonl"
+
+[killswitch]
+path = "~/Jarvis/HALTED"
+
+[queue]
+path = "~/Jarvis/queue.jsonl"
+
+
+# ---------------------------------------------------------------------------
+# Tool tiers. Strictest matching rule wins, so a `never` rule can never be
+# weakened by a later `auto` rule. Tools with no rule are denied.
+# ---------------------------------------------------------------------------
+
+# -- filesystem --
+[[tools]]
+tool = "fs.read"
+tier = "auto"
+note = "read-only, still confined to roots by path checks"
+
+[[tools]]
+tool = "fs.list"
+tier = "auto"
+
+[[tools]]
+tool = "fs.stat"
+tier = "auto"
+
+[[tools]]
+tool = "fs.write"
+tier = "confirm"
+
+[[tools]]
+tool = "fs.delete"
+tier = "confirm"
+
+# -- shell --
+[[tools]]
+tool = "shell.run"
+tier = "confirm"
+note = "every command confirms; argv is shown in the prompt"
+
+[[tools]]
+tool = "shell.run"
+tier = "never"
+when = { command = "curl" }
+note = "network egress via shell bypasses the browser tool's logging"
+
+[[tools]]
+tool = "shell.run"
+tier = "never"
+when = { command = "rm -rf /" }
+
+# -- git --
+[[tools]]
+tool = "git.status"
+tier = "auto"
+
+[[tools]]
+tool = "git.diff"
+tier = "auto"
+
+[[tools]]
+tool = "git.log"
+tier = "auto"
+
+[[tools]]
+tool = "git.commit"
+tier = "confirm"
+
+[[tools]]
+tool = "git.push"
+tier = "confirm"
+
+# -- package management --
+[[tools]]
+tool = "pkg.install"
+tier = "confirm"
+
+# -- browser --
+[[tools]]
+tool = "browser.read"
+tier = "auto"
+note = "output is ingested as untrusted; see provenance.py"
+
+[[tools]]
+tool = "browser.navigate"
+tier = "auto"
+
+[[tools]]
+tool = "browser.click"
+tier = "confirm"
+
+[[tools]]
+tool = "browser.submit_form"
+tier = "confirm"
+
+[[tools]]
+tool = "browser.download"
+tier = "confirm"
+
+# -- always denied --
+[[tools]]
+tool = "creds.read"
+tier = "never"
+
+[[tools]]
+tool = "system.settings"
+tier = "never"

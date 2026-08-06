@@ -1,0 +1,141 @@
+"""Append-only audit log.
+
+One JSON object per line so the file stays greppable:
+
+    grep '"decision":"denied"' audit.jsonl | jq -r '.tool + " " + .reason'
+    grep '"origin":"background"' audit.jsonl
+    grep '"tainted":true' audit.jsonl
+
+Append-only is enforced three ways, in increasing order of strength:
+
+  1. The writer only ever opens with O_APPEND, so concurrent servers cannot
+     interleave partial lines and no seek can overwrite history.
+  2. Each record carries the hash of the previous one. Deleting or editing a
+     line breaks the chain, and `jarvis audit --verify` reports the first
+     broken index. This makes tampering detectable, not impossible.
+  3. The file is chmod 0600 on creation, and the operator is expected to set
+     the append-only file flag (`chflags uappnd` on macOS, `chattr +a` on
+     Linux) outside the process. Code running as the user can always undo
+     that, which is exactly why the hash chain exists as well.
+
+Records are written *before* execution for the request and again after for
+the result. A crash mid-command therefore leaves the intent on disk, which is
+the property you want when reconstructing what happened.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any
+
+GENESIS = "0" * 64
+
+_REDACT_KEYS = {"password", "token", "secret", "api_key", "authorization", "cookie"}
+_MAX_VALUE_LEN = 512
+
+
+def _redact(args: dict[str, Any]) -> dict[str, Any]:
+    """Keep the log useful without turning it into a second credential store."""
+    out: dict[str, Any] = {}
+    for key, value in args.items():
+        if key.casefold() in _REDACT_KEYS:
+            out[key] = "<redacted>"
+            continue
+        text = value if isinstance(value, (int, float, bool, type(None))) else str(value)
+        if isinstance(text, str) and len(text) > _MAX_VALUE_LEN:
+            text = text[:_MAX_VALUE_LEN] + f"…<+{len(text) - _MAX_VALUE_LEN}B>"
+        out[key] = text
+    return out
+
+
+class AuditLog:
+    def __init__(self, path: Path):
+        self.path = path
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.path.exists():
+            # 0600 from the moment it exists; never widen it later.
+            fd = os.open(self.path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+            os.close(fd)
+
+    def _last_hash(self) -> str:
+        last = None
+        try:
+            with self.path.open("rb") as handle:
+                for line in handle:
+                    if line.strip():
+                        last = line
+        except FileNotFoundError:
+            return GENESIS
+        if last is None:
+            return GENESIS
+        try:
+            return json.loads(last)["hash"]
+        except (json.JSONDecodeError, KeyError):
+            return GENESIS
+
+    def write(self, event: str, **fields: Any) -> dict[str, Any]:
+        """Append one record and return it. Never raises on serialization."""
+        if "args" in fields and isinstance(fields["args"], dict):
+            fields["args"] = _redact(fields["args"])
+
+        record: dict[str, Any] = {
+            "ts": time.time(),
+            "iso": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime()),
+            "event": event,
+            **fields,
+        }
+        record["prev"] = self._last_hash()
+        payload = json.dumps(record, sort_keys=True, default=str, separators=(",", ":"))
+        record["hash"] = hashlib.sha256(payload.encode()).hexdigest()
+
+        line = json.dumps(record, sort_keys=True, default=str, separators=(",", ":")) + "\n"
+        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line.encode())
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return record
+
+    def verify(self) -> tuple[bool, int | None, str]:
+        """Walk the chain. Returns (ok, first_bad_line_number, message)."""
+        prev = GENESIS
+        index = 0
+        with self.path.open("rb") as handle:
+            for index, raw in enumerate(handle, start=1):
+                if not raw.strip():
+                    continue
+                try:
+                    record = json.loads(raw)
+                except json.JSONDecodeError:
+                    return False, index, "line is not valid JSON"
+                if record.get("prev") != prev:
+                    return False, index, (
+                        f"prev mismatch: record claims {record.get('prev', '')[:12]}, "
+                        f"chain expects {prev[:12]} — a preceding line was altered or removed"
+                    )
+                stated = record.pop("hash", None)
+                recomputed = hashlib.sha256(
+                    json.dumps(record, sort_keys=True, default=str, separators=(",", ":")).encode()
+                ).hexdigest()
+                if stated != recomputed:
+                    return False, index, "record body does not match its own hash"
+                prev = stated
+        return True, None, f"chain intact across {index} record(s)"
+
+    def tail(self, count: int = 20) -> list[dict[str, Any]]:
+        if not self.path.exists():
+            return []
+        with self.path.open("rb") as handle:
+            lines = [ln for ln in handle if ln.strip()]
+        out = []
+        for raw in lines[-count:]:
+            try:
+                out.append(json.loads(raw))
+            except json.JSONDecodeError:
+                continue
+        return out

@@ -1,0 +1,24 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(uv --version)",
+      "Bash(python3 -c \"import mcp; print\\('mcp', mcp.__version__ if hasattr\\(mcp,'__version__'\\) else 'installed'\\)\")",
+      "Bash(git --version)",
+      "Bash(git init *)",
+      "Bash(uv venv *)",
+      "Bash(uv pip *)",
+      "Bash(.venv/bin/python -m pytest -q)",
+      "Bash(cp src/jarvis/provenance.py /tmp/prov.bak)",
+      "Bash(.venv/bin/python -)",
+      "Bash(export JARVIS_POLICY=/Users/rithish/Jarvis/policy.toml)",
+      "Bash(.venv/bin/jarvis status *)",
+      "Bash(.venv/bin/jarvis check *)",
+      "Bash(.venv/bin/jarvis kill *)",
+      "Bash(.venv/bin/jarvis resume *)",
+      "Bash(.venv/bin/jarvis audit *)",
+      "Bash(.venv/bin/python -c ' *)",
+      "Bash(git add *)",
+      "Bash(git -c user.name=Rithish -c user.email=rithish2006@gmail.com commit -q -m ' *)"
+    ]
+  }
+}

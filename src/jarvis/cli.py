@@ -1,0 +1,158 @@
+"""Operator surface. The kill switch lives here.
+
+    jarvis kill  [reason]     halt the loop, revoke all tool access
+    jarvis resume             re-arm (explicit, never automatic)
+    jarvis status             tier summary, roots, switch state
+    jarvis audit [-n] [--verify]
+    jarvis queue [--promote ID | --discard ID]
+    jarvis check <tool> <path>   dry-run the policy against a path
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+from jarvis import config as config_mod
+from jarvis.audit import AuditLog
+from jarvis.errors import ConfigError, JarvisError
+from jarvis.killswitch import KillSwitch
+from jarvis.queue import ActionQueue
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="jarvis")
+    parser.add_argument("--policy", type=Path, default=None)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    kill = sub.add_parser("kill", help="halt the loop and revoke all tool access")
+    kill.add_argument("reason", nargs="*", default=[])
+
+    sub.add_parser("resume", help="re-arm tool access")
+    sub.add_parser("status", help="show policy and kill-switch state")
+
+    audit = sub.add_parser("audit", help="inspect the audit log")
+    audit.add_argument("-n", type=int, default=20)
+    audit.add_argument("--verify", action="store_true", help="check the hash chain")
+
+    queue = sub.add_parser("queue", help="list or resolve drafted actions")
+    queue.add_argument("--promote", metavar="ID")
+    queue.add_argument("--discard", metavar="ID")
+
+    check = sub.add_parser("check", help="dry-run policy against a path")
+    check.add_argument("tool")
+    check.add_argument("path")
+    check.add_argument("--write", action="store_true")
+
+    args = parser.parse_args(argv)
+
+    try:
+        cfg = config_mod.load(args.policy)
+    except ConfigError as exc:
+        # kill must work even when the policy is broken — that is precisely
+        # when you are most likely to want it.
+        if args.cmd == "kill":
+            fallback = KillSwitch(Path.home() / "Jarvis" / "HALTED")
+            print(fallback.engage(" ".join(args.reason)).describe())
+            return 0
+        print(f"config error: {exc}", file=sys.stderr)
+        return 2
+
+    switch = KillSwitch(cfg.killswitch_path)
+
+    if args.cmd == "kill":
+        state = switch.engage(" ".join(args.reason))
+        AuditLog(cfg.audit_path).write("killswitch_engaged", reason=state.reason)
+        print(state.describe())
+        print("All tool access revoked. `jarvis resume` to re-arm.")
+        return 0
+
+    if args.cmd == "resume":
+        AuditLog(cfg.audit_path).write("killswitch_released")
+        print(switch.release().describe())
+        return 0
+
+    if args.cmd == "status":
+        print(switch.state().describe())
+        print(f"\npolicy:     {args.policy or config_mod.DEFAULT_CONFIG_PATH}")
+        print(f"audit:      {cfg.audit_path}")
+        print(f"default:    {cfg.default_tier.value}")
+        print("\nroots (read+write):")
+        for root in cfg.roots:
+            print(f"  {root}")
+        print("roots (read-only):")
+        for root in cfg.read_only_roots or []:
+            print(f"  {root}")
+        print(f"\ndeny patterns: {len(cfg.deny_patterns)}")
+        print("tool rules:")
+        for rule in cfg.tool_rules:
+            note = f"  # {rule.note}" if rule.note else ""
+            print(f"  {rule.name}{note}")
+        return 0
+
+    if args.cmd == "audit":
+        log = AuditLog(cfg.audit_path)
+        if args.verify:
+            ok, line, message = log.verify()
+            print(("OK: " if ok else f"TAMPERED at line {line}: ") + message)
+            return 0 if ok else 1
+        for record in log.tail(args.n):
+            decision = record.get("decision", record.get("event", ""))
+            flag = "!" if record.get("tainted") else " "
+            print(
+                f"{record.get('iso', '')} {flag} {decision:<18} "
+                f"{record.get('tool', '')}  origin={record.get('origin', '-')}"
+                + (f"  {record['reason']}" if record.get("reason") else "")
+            )
+        return 0
+
+    if args.cmd == "queue":
+        aq = ActionQueue(cfg.queue_path)
+        if args.discard:
+            resolved = aq.resolve(args.discard, "discarded")
+            print(f"discarded {args.discard}" if resolved else f"no such action {args.discard}")
+            return 0 if resolved else 1
+        if args.promote:
+            action = aq.get(args.promote)
+            if action is None:
+                print(f"no such action {args.promote}", file=sys.stderr)
+                return 1
+            print(action.describe())
+            print(
+                "\nPromotion re-runs full authorization in a foreground turn, "
+                "including the taint warning above.\nWire this to your host's "
+                "approval UI; the CLI intentionally cannot approve on your behalf."
+            )
+            return 0
+        pending = aq.pending()
+        if not pending:
+            print("no queued actions")
+            return 0
+        for action in pending:
+            print(action.describe())
+            print()
+        return 0
+
+    if args.cmd == "check":
+        from jarvis.broker import Broker
+
+        broker = Broker(cfg)
+        verdict = broker._check_path(args.path, writes=args.write)
+        tier, rule = cfg.tier_for_tool(args.tool, {"path": args.path})
+        if verdict.denied:
+            print(f"DENIED  {verdict.reason}\n        rule: {verdict.rule}")
+            return 1
+        print(f"path OK -> {verdict.path}")
+        print(f"tool tier: {tier.value}  (rule: {rule})")
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except JarvisError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        sys.exit(1)
