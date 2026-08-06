@@ -8,14 +8,27 @@ type error rather than a review finding.
 Order of evaluation, strictest first:
 
     1. kill switch            engaged -> nothing runs, full stop
-    2. filesystem containment resolve args, deny outside roots
-    3. deny patterns          credential paths, always NEVER
-    4. read-only roots        writes into them are NEVER
-    5. tool rules             strictest matching rule from policy.toml
-    6. tier dispatch          AUTO grants; NEVER denies; CONFIRM needs approval
-    7. trust boundary         tainted/inferred CONFIRM needs *fresh*, in-turn,
+    2. self-protection        policy.toml, the audit log and the enforcement
+                              source are refused to every tool but the three
+                              read-only ones, independent of root membership
+    3. filesystem containment resolve args, deny outside roots
+    4. deny patterns          credential paths, always NEVER
+    5. read-only roots        writes into them are NEVER
+    6. tool rules             strictest matching rule from policy.toml
+    7. tier dispatch          AUTO grants; NEVER denies; CONFIRM needs approval
+    8. trust boundary         tainted/inferred CONFIRM needs *fresh*, in-turn,
                               argument-bound approval — a standing grant is
                               not accepted
+
+Check 2 is new in Phase 2 Step 0 and is inserted at the front rather than
+woven in: it is an unconditional refusal, so placing it first cannot change
+the outcome of any call that was already denied, only of calls that were
+wrongly allowed. The relative order of the checks that existed before is
+unchanged; they are renumbered, not reordered.
+
+`StandingGrants.attach` also runs, immediately after the kill switch. It is
+not a check — it makes no allow/deny decision and can only *shrink* the set
+of live standing grants. See standing.py.
 
 Every branch writes an audit record before returning, including the denials.
 """
@@ -28,6 +41,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from jarvis import selfprotect
 from jarvis.approval import ApprovalPrompt, mint
 from jarvis.audit import AuditLog
 from jarvis.config import PolicyConfig
@@ -137,13 +151,22 @@ class Broker:
             record("halted", reason=state.describe(), standing_revoked=revoked or None)
             raise KillSwitchEngaged(state.describe())
 
-        # 2/3/4. Filesystem containment, deny patterns, read-only roots.
+        # Session attendance. Not a check — it returns no verdict and can only
+        # destroy standing grants, never create one — so it is safe here and
+        # must be here: it has to see auto-tier calls too, or a background turn
+        # that only reads would never trip the latch.
+        detached = self.standing.attach(turn)
+        if detached is not None:
+            self.audit.write("session_detached", session=self.standing.session_id,
+                             reason=detached, turn=turn.turn_id)
+
+        # 2. Self-protection. 3/4/5. Containment, deny patterns, read-only roots.
         resolved_args = dict(request.args)
         for arg_name in request.path_args:
             raw = request.args.get(arg_name)
             if raw is None:
                 continue
-            verdict = self._check_path(str(raw), writes=request.writes)
+            verdict = self._check_path(str(raw), writes=request.writes, tool=request.tool)
             if verdict.denied:
                 record("denied", reason=verdict.reason, rule=verdict.rule)
                 raise Denied(verdict.reason, rule=verdict.rule)
@@ -275,9 +298,17 @@ class Broker:
             expires_at=now + GRANT_TTL_SECONDS,
         )
 
-    def _check_path(self, raw: str, *, writes: bool) -> "PathVerdict":
+    def _check_path(self, raw: str, *, writes: bool, tool: str | None = None) -> "PathVerdict":
         resolved = resolve(raw)
         path = resolved.resolved
+
+        # Self-protection beats everything, including containment. These paths
+        # are inside a declared root by design — that is precisely the hole.
+        # `tool` rather than `writes` is the key: `writes` is caller-declared,
+        # and a mutator that forgets to declare itself must still be refused.
+        breach = selfprotect.violation(path, tool=tool, config=self.config)
+        if breach is not None:
+            return PathVerdict(denied=True, path=path, reason=breach, rule="self_protect")
 
         # Deny patterns beat containment: a credential file inside a declared
         # root is still a credential file.

@@ -1,11 +1,12 @@
-"""Session-scoped standing grants.
+"""Standing grants, scoped to an attended session.
 
 Without these, confirm tier means approving every single write by hand and
 the layer gets switched off within a day. With them, the trust boundary needs
 a precise statement of when they may be used — and that statement is the
 whole point:
 
-    A standing grant is consulted ONLY when
+    A standing grant is consulted ONLY when the session that issued it is
+    still attended, the calling turn belongs to that session, and
     TurnContext.requires_fresh_approval() is False.
 
 which is to say: only on a turn that ingested no untrusted content, for a
@@ -19,9 +20,34 @@ backdoor into src/auth.py. That turn is tainted, so the standing grant does
 not apply, and you see a prompt that says a web page is why you are being
 asked.
 
-Deliberately in-memory and process-scoped. There is no file, so there is no
-stale authority surviving a restart and nothing to steal off disk. Ending the
-session is a complete revocation.
+## Attendance, and why "session" is not "process"
+
+Phase 1 said "session-scoped" and implemented process-scoped. The object
+lived as long as the interpreter, and `find` merely *hid* grants from an
+unattended turn rather than ending them. Two consequences:
+
+  - A grant issued while you were at the keyboard was still live an hour
+    later when you were not, waiting for the next attended-looking turn.
+    Hiding is not revocation: attended → background → attended restored it.
+  - "The session" had no representation at all, so a second session served
+    by the same process inherited the first one's allowances.
+
+Now attendance is a property of the session and it is a **one-way latch**.
+`attach()` runs on every authorization. The moment it sees a turn with no
+user present — or an attended gap longer than ATTENTION_IDLE_SECONDS — the
+session is detached and every grant in it is destroyed, permanently. Coming
+back to the keyboard does not restore them; it is a new session, and you
+re-grant if you still want it. A grant therefore cannot survive into a turn
+with no human present, in the strong sense: there is nothing left to survive.
+
+The practical consequence is a deployment rule, not a bug: **background and
+proactive work must run against its own StandingGrants instance.** Share one
+with the interactive session and the first proactive tick destroys the user's
+grants, which is safe but useless. A separate session for background work has
+no grants in it by construction, which is the intended posture anyway.
+
+Still deliberately in-memory. There is no file, so there is no stale
+authority surviving a restart and nothing to steal off disk.
 """
 
 from __future__ import annotations
@@ -31,11 +57,19 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from jarvis.errors import Denied
 from jarvis.paths import is_contained
 from jarvis.tiers import Origin
 from jarvis.provenance import TurnContext
 
 DEFAULT_TTL_SECONDS = 3600.0
+
+ATTENTION_IDLE_SECONDS = 900.0
+"""How long a session may go without an attended turn before it is detached.
+
+Covers the case no per-turn check can: you walked away and nothing ran at
+all, so no unattended turn ever arrived to trip the latch. Without this,
+"attended" would mean "attended at some point in the last hour"."""
 
 
 @dataclass(frozen=True)
@@ -66,11 +100,64 @@ class StandingGrant:
 
 
 class StandingGrants:
-    """Holder for one session's standing grants."""
+    """One attended session's standing grants.
+
+    The instance *is* the session. Its lifetime is the session's lifetime,
+    and detaching it is irreversible — construct a new one for a new session.
+    """
 
     def __init__(self, session_id: str | None = None):
         self.session_id = session_id or uuid.uuid4().hex[:12]
         self._grants: list[StandingGrant] = []
+        self._attended = True
+        self._last_attended = time.time()
+        self._detached_reason = ""
+
+    @property
+    def attended(self) -> bool:
+        return self._attended
+
+    @property
+    def detached_reason(self) -> str:
+        return self._detached_reason
+
+    def attach(self, turn: TurnContext) -> str | None:
+        """Observe a turn. Returns a reason string if this detached the session.
+
+        Called by the broker on every authorization, before any path or tier
+        check. It makes no allow/deny decision — the only thing it can do is
+        destroy grants — so it is safe ahead of the checks and it must run on
+        *every* call, including auto-tier reads, or an unattended turn that
+        only reads would leave the latch untripped.
+        """
+        if not self._attended:
+            return None
+
+        if not turn.user_present:
+            return self._detach("a turn ran with no user present")
+
+        idle = time.time() - self._last_attended
+        if idle > ATTENTION_IDLE_SECONDS:
+            return self._detach(f"no attended turn for {int(idle)}s")
+
+        self._last_attended = time.time()
+        if turn.session_id is None:
+            # Adopt. A turn arriving without a session joins the one already
+            # running; it does not get to name a session of its own, so it
+            # cannot claim membership of a session it was not part of.
+            turn.session_id = self.session_id
+        return None
+
+    def _detach(self, reason: str) -> str:
+        count = len(self._grants)
+        self._grants.clear()
+        self._attended = False
+        self._detached_reason = reason
+        return f"{reason}; {count} standing grant(s) revoked"
+
+    def end(self) -> str:
+        """Explicitly end the session. Same latch, same irreversibility."""
+        return self._detach("session ended") if self._attended else self._detached_reason
 
     def add(
         self,
@@ -85,7 +172,16 @@ class StandingGrants:
         Call this only in response to an explicit user instruction such as
         "stop asking about writes under src for the next hour". It must never
         be called because the assistant judged the repetition annoying.
+
+        Refused outright on a detached session, so a background turn cannot
+        re-grant what its own arrival revoked.
         """
+        if not self._attended:
+            raise Denied(
+                f"session {self.session_id} is no longer attended "
+                f"({self._detached_reason}); standing grants need a human present",
+                rule="standing.detached",
+            )
         now = time.time()
         grant = StandingGrant(
             tool=tool,
@@ -104,9 +200,31 @@ class StandingGrants:
     ) -> StandingGrant | None:
         """The gate. Returns None whenever fresh approval is required.
 
-        The taint check happens here rather than at the call site so that a
+        Every condition is checked here rather than at the call site so that a
         future caller cannot reach standing grants without passing through it.
+
+        Honesty about the first two lines: both are currently **subsumed** and
+        no test can distinguish them. `_detach` clears the grant list, so a
+        detached session has nothing to return anyway; and
+        `requires_fresh_approval` is False only when `user_present` is True, so
+        the second can never be the deciding branch. Deleting both leaves the
+        suite green — verified by mutation, not assumed.
+
+        They stay because each is load-bearing under a plausible future edit
+        (a `_detach` that stops clearing, a predicate that stops consulting
+        presence), and because a gate that is cheap and unreachable is a
+        better failure mode here than one that is missing. What they are not
+        is *tested*, and the README says so rather than counting them as
+        evidence.
         """
+        if not self._attended:
+            return None
+        if not turn.user_present:
+            return None
+        if turn.session_id != self.session_id:
+            # Includes session_id None: a turn nobody adopted holds no
+            # membership, and membership is what a standing grant is scoped to.
+            return None
         if turn.requires_fresh_approval(origin, args_tainted):
             return None
         for grant in self._grants:

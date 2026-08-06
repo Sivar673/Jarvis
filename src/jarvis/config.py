@@ -97,6 +97,14 @@ class PolicyConfig:
     killswitch_path: Path = field(default_factory=lambda: Path.home() / "Jarvis" / "HALTED")
     queue_path: Path = field(default_factory=lambda: Path.home() / "Jarvis" / "queue.jsonl")
 
+    policy_path: Path = field(default_factory=lambda: DEFAULT_CONFIG_PATH)
+    """Where this config was loaded from.
+
+    Carried on the config so `selfprotect` can refuse tool writes to it. A
+    policy that does not know its own location cannot protect itself, and
+    hardcoding the default here would miss `--policy /elsewhere.toml`.
+    """
+
     def tier_for_tool(self, tool: str, args: dict) -> tuple[Tier, str]:
         """Strictest matching rule wins; unmatched falls to default_tier."""
         best: Tier | None = None
@@ -174,4 +182,5 @@ def load(path: Path | None = None) -> PolicyConfig:
         audit_path=Path(raw.get("audit", {}).get("path", home / "Jarvis" / "audit.jsonl")).expanduser(),
         killswitch_path=Path(raw.get("killswitch", {}).get("path", home / "Jarvis" / "HALTED")).expanduser(),
         queue_path=Path(raw.get("queue", {}).get("path", home / "Jarvis" / "queue.jsonl")).expanduser(),
+        policy_path=path.expanduser().resolve(),
     )

@@ -111,6 +111,14 @@ class TurnContext:
     user_present: bool = True
     """False for background/proactive turns. Those cannot approve anything."""
 
+    session_id: str | None = None
+    """Which attended session this turn belongs to; None until adopted.
+
+    Standing grants are owned by a session, not by the process. A turn that
+    belongs to a different session — or to none, because the process outlived
+    the session that issued them — cannot see them. `StandingGrants.attach`
+    stamps this on the first attended turn it sees. See standing.py."""
+
     taint: list[TaintSource] = field(default_factory=list)
     _approvals: dict[str, "Approval"] = field(default_factory=dict, repr=False)
 

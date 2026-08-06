@@ -138,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
         from jarvis.broker import Broker
 
         broker = Broker(cfg)
-        verdict = broker._check_path(args.path, writes=args.write)
+        verdict = broker._check_path(args.path, writes=args.write, tool=args.tool)
         tier, rule = cfg.tier_for_tool(args.tool, {"path": args.path})
         if verdict.denied:
             print(f"DENIED  {verdict.reason}\n        rule: {verdict.rule}")
