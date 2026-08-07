@@ -47,7 +47,13 @@ from jarvis.audit import AuditLog
 from jarvis.config import PolicyConfig
 from jarvis.errors import ApprovalRequired, Denied, KillSwitchEngaged
 from jarvis.killswitch import KillSwitch
-from jarvis.paths import contained_by_any, deepest_existing, fold_always, resolve
+from jarvis.paths import (
+    ResolvedPath,
+    contained_by_any,
+    deepest_existing,
+    fold_always,
+    resolve,
+)
 from jarvis.provenance import TurnContext, digest_args
 from jarvis.standing import StandingGrants
 from jarvis.tiers import Origin, Tier
@@ -70,6 +76,16 @@ class ToolRequest:
     """Args whose values came from untrusted content. See provenance.py."""
 
 
+_MINT = object()
+"""Held by this module. `Grant.__post_init__` refuses to construct without it.
+
+This does not make forgery impossible — nothing in Python does — but it moves
+the cost from "a Grant is a dataclass, I'll just make one" to "I deliberately
+imported a private sentinel from the broker". Reviewers can grep for `_MINT`
+and find every construction site; there is currently one.
+"""
+
+
 @dataclass(frozen=True)
 class Grant:
     """One-shot authorization. Consumed by the executor, then dead.
@@ -78,6 +94,13 @@ class Grant:
     policy actually approved. An executor that uses `request.args` instead of
     `grant.resolved_args` reintroduces the TOCTOU the resolver closed, so
     executors take a Grant and never see the raw request.
+
+    `path_facts` carries what the resolver *learned* alongside what it decided.
+    The executor needs `ResolvedPath.tail_exists` to pick its open flags — a
+    path whose final component did not exist at check time must be created
+    with O_EXCL, or the check's conclusion is silently untrue by the time the
+    syscall runs. Recomputing that in the executor would reintroduce the race,
+    so it travels on the grant instead. See servers/safeio.py.
     """
 
     grant_id: str
@@ -88,7 +111,16 @@ class Grant:
     turn_id: str
     issued_at: float
     expires_at: float
+    path_facts: dict[str, ResolvedPath] = field(default_factory=dict)
     _used: list[bool] = field(default_factory=lambda: [False], repr=False)
+    _mint: Any = None
+
+    def __post_init__(self) -> None:
+        if self._mint is not _MINT:
+            raise Denied(
+                "Grant is not constructible outside Broker.authorize",
+                rule="grant.forged",
+            )
 
     def consume(self) -> dict[str, Any]:
         if self._used[0]:
@@ -97,6 +129,21 @@ class Grant:
             raise Denied(f"grant {self.grant_id} expired", rule="grant.expiry")
         self._used[0] = True
         return self.resolved_args
+
+    def facts(self, arg_name: str) -> ResolvedPath:
+        """The resolver's findings for a path argument.
+
+        Raises rather than defaulting: an executor asking about an argument
+        the broker never resolved is a wiring bug, and guessing `tail_exists`
+        would guess the unsafe way.
+        """
+        if arg_name not in self.path_facts:
+            raise Denied(
+                f"{self.tool}: no resolved path recorded for {arg_name!r}; "
+                f"the tool spec must declare it in path_args",
+                rule="grant.unresolved_path",
+            )
+        return self.path_facts[arg_name]
 
 
 GRANT_TTL_SECONDS = 120.0
@@ -162,6 +209,7 @@ class Broker:
 
         # 2. Self-protection. 3/4/5. Containment, deny patterns, read-only roots.
         resolved_args = dict(request.args)
+        path_facts: dict[str, ResolvedPath] = {}
         for arg_name in request.path_args:
             raw = request.args.get(arg_name)
             if raw is None:
@@ -171,6 +219,7 @@ class Broker:
                 record("denied", reason=verdict.reason, rule=verdict.rule)
                 raise Denied(verdict.reason, rule=verdict.rule)
             resolved_args[arg_name] = str(verdict.path)
+            path_facts[arg_name] = verdict.resolved
 
         # 5. Tool rules.
         tier, rule = self.config.tier_for_tool(request.tool, request.args)
@@ -188,7 +237,7 @@ class Broker:
             # the boundary below. The origin is still logged so an inferred
             # read burst is greppable after the fact.
             record("granted", rule=rule, tier=tier.value)
-            return self._issue(request, resolved_args, tier, rule, turn)
+            return self._issue(request, resolved_args, tier, rule, turn, path_facts)
 
         # CONFIRM.
         needs_fresh = turn.requires_fresh_approval(request.origin, args_tainted)
@@ -198,7 +247,7 @@ class Broker:
         #     the prompt and said yes anyway.
         if turn.find_approval(args_digest) is not None:
             record("granted", rule=rule, tier=tier.value, via="in_turn_approval")
-            return self._issue(request, resolved_args, tier, rule, turn)
+            return self._issue(request, resolved_args, tier, rule, turn, path_facts)
 
         # 7b. Standing grant. THIS is where the trust boundary bites:
         #     StandingGrants.find returns None whenever fresh approval is
@@ -213,7 +262,7 @@ class Broker:
         if standing is not None:
             record("granted", rule=rule, tier=tier.value, via="standing_grant",
                    standing=standing.describe())
-            return self._issue(request, resolved_args, tier, rule, turn)
+            return self._issue(request, resolved_args, tier, rule, turn, path_facts)
 
         prompt = ApprovalPrompt(
             tool=request.tool,
@@ -285,6 +334,7 @@ class Broker:
         tier: Tier,
         rule: str,
         turn: TurnContext,
+        path_facts: dict[str, ResolvedPath],
     ) -> Grant:
         now = time.time()
         return Grant(
@@ -296,10 +346,28 @@ class Broker:
             turn_id=turn.turn_id,
             issued_at=now,
             expires_at=now + GRANT_TTL_SECONDS,
+            path_facts=path_facts,
+            _mint=_MINT,
         )
 
+    def _resolution_base(self) -> Path | None:
+        """Where a relative path argument is anchored.
+
+        The first declared read+write root, not the process cwd. Phase 1's
+        paths.py claimed the broker "always passes an explicit base" and then
+        did not — harmless while nothing executed, but Step 1 made it live:
+        an MCP server inherits its cwd from whatever launched it, so
+        `fs.read("notes.md")` would mean a different file depending on the
+        client's working directory. Anchoring to policy makes the meaning of
+        a relative path a property of the config rather than of the launch.
+        """
+        for candidate in (self.config.roots, self.config.read_only_roots):
+            if candidate:
+                return candidate[0]
+        return None
+
     def _check_path(self, raw: str, *, writes: bool, tool: str | None = None) -> "PathVerdict":
-        resolved = resolve(raw)
+        resolved = resolve(raw, base=self._resolution_base())
         path = resolved.resolved
 
         # Self-protection beats everything, including containment. These paths
@@ -308,7 +376,8 @@ class Broker:
         # and a mutator that forgets to declare itself must still be refused.
         breach = selfprotect.violation(path, tool=tool, config=self.config)
         if breach is not None:
-            return PathVerdict(denied=True, path=path, reason=breach, rule="self_protect")
+            return PathVerdict(denied=True, path=path, reason=breach,
+                               rule="self_protect", resolved=resolved)
 
         # Deny patterns beat containment: a credential file inside a declared
         # root is still a credential file.
@@ -320,6 +389,7 @@ class Broker:
                     path=path,
                     reason=f"{path} matches never-tier pattern {pattern!r}",
                     rule=f"deny:{pattern}",
+                    resolved=resolved,
                 )
 
         all_roots = self.config.roots + self.config.read_only_roots
@@ -335,6 +405,7 @@ class Broker:
                     f"({', '.join(str(r) for r in all_roots)})"
                 ),
                 rule="roots.outside",
+                resolved=resolved,
             )
 
         if writes and contained_by_any(path, self.config.read_only_roots) is not None:
@@ -344,9 +415,10 @@ class Broker:
                     path=path,
                     reason=f"{path} is in a read-only root; writes are never-tier there",
                     rule="roots.read_only",
+                    resolved=resolved,
                 )
 
-        return PathVerdict(denied=False, path=path, reason="", rule="")
+        return PathVerdict(denied=False, path=path, reason="", rule="", resolved=resolved)
 
 
 @dataclass(frozen=True)
@@ -355,6 +427,10 @@ class PathVerdict:
     path: Path
     reason: str
     rule: str
+    resolved: ResolvedPath | None = None
+    """The resolver's full findings, including `tail_exists`. Carried onto the
+    Grant so the executor picks its open flags from what was actually checked
+    rather than re-statting and racing itself."""
 
 
 def _matches_component(folded_path: str, pattern: str) -> bool:

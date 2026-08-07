@@ -45,6 +45,18 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("path")
     check.add_argument("--write", action="store_true")
 
+    serve = sub.add_parser("serve", help="run an MCP server on stdio")
+    serve.add_argument("server", choices=["fs", "shell"])
+    serve.add_argument(
+        "--attended",
+        action="store_true",
+        help=(
+            "declare that a human is present for this session. Off by default: "
+            "a server that assumed a user was there would be handing itself the "
+            "autonomy switch, and confirm-tier work would stop queueing."
+        ),
+    )
+
     args = parser.parse_args(argv)
 
     try:
@@ -132,6 +144,24 @@ def main(argv: list[str] | None = None) -> int:
         for action in pending:
             print(action.describe())
             print()
+        return 0
+
+    if args.cmd == "serve":
+        from jarvis.broker import Broker
+        from jarvis.provenance import TurnContext
+        from jarvis.servers import fs as fs_server
+        from jarvis.servers import shell as shell_server
+        from jarvis.servers.stdio import serve as run_stdio
+        from jarvis.tiers import Origin
+
+        broker = Broker(cfg)
+        builder = {"fs": fs_server.build, "shell": shell_server.build}[args.server]
+        attended = args.attended
+        run_stdio(
+            builder(broker),
+            turn_factory=lambda: TurnContext(user_present=attended),
+            origin=Origin.USER_DIRECTED if attended else Origin.BACKGROUND,
+        )
         return 0
 
     if args.cmd == "check":

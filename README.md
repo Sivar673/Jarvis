@@ -1,14 +1,16 @@
 # Jarvis — capability layer
 
-Phase 1: the permission layer. **No tool has teeth yet.** Nothing in this
-package executes a command, opens a socket, or writes a file on your behalf.
-That is intentional — the enforcement path exists and is tested before any
-executor is written against it.
+Phase 1 built the permission layer with no executors behind it, deliberately:
+the enforcement path existed and was tested before anything could act on a
+grant. Phase 2 adds the first executors — `fs.read`, `fs.write`, `shell.run`
+— each an MCP server, each taking a `Grant` and never a request.
 
-Phase 2 Step 0 patched two holes Phase 1 shipped with: the layer could be
-edited by the tools it governs, and "session-scoped" standing grants were
-really process-scoped. See [Self-protection](#self-protection) and
-[Attendance](#attendance-why-session-is-not-process).
+- Step 0 patched two holes Phase 1 shipped with: the layer could be edited by
+  the tools it governs, and "session-scoped" standing grants were really
+  process-scoped. See [Self-protection](#self-protection) and
+  [Attendance](#attendance-why-session-is-not-process).
+- Step 1 added the [executors](#executors), and moved `turn.ingest()` from a
+  rule tool authors must follow into a chokepoint they cannot route around.
 
 ```bash
 uv venv --python 3.12 && uv pip install -e ".[dev]"
@@ -214,6 +216,22 @@ allowlist takes a human at a keyboard.
 behaviour without a reinstall, so it is out of scope for now — but a
 build-hook injection there would survive the next `pip install -e`.
 
+**A tool body can escape `dispatch` by raising `KillSwitchEngaged`.** That
+exception is deliberately re-raised rather than ingested, so a body raising it
+sends its message to the host's error handler instead of the transcript. It
+cannot smuggle content into context that way — the host does not transcribe
+errors — but it is the one body-reachable exit that skips ingestion. Tested,
+named, not fixed: making it ingest would mean a real halt gets treated as a
+tool result the model can reason around.
+
+**Frame-walking is not defended.** `sys._getframe()` reaches `dispatch`'s
+locals and therefore the turn. Python has no in-process enforcement boundary;
+the answer is process isolation, in Phase 3.
+
+**`ToolServer.dispatch` is not actually final.** A subclass could override it
+and break every guarantee above. Python has no `final`, and the tests assert
+current subclasses do not — which is a check on this repo, not on yours.
+
 ## Permission tiers
 
 Set in [`policy.toml`](policy.toml). Unmatched tools are **denied** — adding a
@@ -290,22 +308,107 @@ mint a grant refuses to.
 - `jarvis kill` works even when `policy.toml` is broken — that's precisely
   when you most want it.
 
-## Phase 2 — and the one rule for it
+## Executors
 
-Three MCP servers (`shell`, `fs`, `browser`), each with an explicit tool
-surface. Every handler must:
+`fs.read`, `fs.write`, `shell.run`. Each is an MCP server; each tool body has
+the signature `(grant: Grant) -> Any` and nothing else.
 
-1. Build a `ToolRequest`, naming `path_args` and setting `writes`.
-2. Call `Broker.authorize` and act **only** on `grant.consume()`.
-3. Call `turn.ingest(...)` on every tool result before it re-enters context.
+```bash
+jarvis serve fs                 # stdio MCP server, unattended by default
+jarvis serve shell --attended   # declare a human is present
+```
 
-Step 3 is the one that silently rots. If a single tool returns output without
-ingesting it, that content becomes invisible to the boundary and can steer a
-confirm-tier action without ever raising the warning. It belongs in the server
-base class, applied to every result by default — never left to individual tool
-authors to remember.
+`--attended` is opt-in on purpose. A server that assumed a user was there
+would be handing itself the autonomy switch — confirm-tier work would stop
+queueing and start prompting into the void.
 
-Also for Phase 2: `grant.consume()` hands back resolved paths, but the final
-path component can still be swapped between check and syscall. Executors must
-open with `O_NOFOLLOW` / dir-fd-relative calls. `ResolvedPath.tail_exists`
-flags when it matters.
+### The one rule, and how it stopped being a rule
+
+Phase 1 said every handler must call `turn.ingest(...)` on every result, and
+that step 3 "is the one that silently rots". It is no longer a handler's job.
+[`ToolServer.dispatch`](src/jarvis/servers/base.py) is the only public way to
+run a tool and the only producer of `Ingested`, the only type a host may put
+in the transcript.
+
+The claim is that a tool body cannot put a byte into the transcript except
+through `turn.ingest()`. Four mechanisms, because "return a value" is not the
+only way out of a function:
+
+| Route out of a body | Closed by |
+|---|---|
+| `return value` | coerced to text and ingested; a live object cannot pass |
+| `raise Exception` | caught, message ingested, reported as a failed result |
+| `print(...)` | `sys.stdout`/`sys.stderr` redirected around the body |
+| `os.write(1, ...)` | fd 1 dup'd to a private descriptor at startup, then pointed at stderr ([stdio.py](src/jarvis/servers/stdio.py)) |
+| asking for the turn | registration rejects any body whose signature is not `(grant)` |
+| finding the turn | no module global, no `self._turn`; it lives only on `dispatch`'s stack |
+
+The exception case is the one most likely to be missed in review. An exception
+message is tool-derived content — a filename, a stderr fragment, an
+attacker-chosen string — and uncaught it reaches the host as an error that
+never touched the boundary.
+
+The fd case is the only one that cannot be made in pure Python, and it matters
+specifically because an MCP stdio server's fd 1 *is* the protocol channel: a
+raw write there is a frame injected into the client's context. Tested against
+a real hostile server in a real subprocess, because the claim is about process
+descriptors.
+
+**What is not claimed:** a body that deliberately walks `sys._getframe()` up
+into `dispatch`'s locals reaches the turn. `test_the_documented_escape_hatch_really_is_open`
+asserts that hole exists rather than pretending it away. The claim is that no
+*ordinary* code path leaks — that you cannot bypass ingestion by forgetting
+something. The boundary for genuinely hostile tool code is process isolation,
+which is Phase 3.
+
+### Closing the TOCTOU
+
+`grant.consume()` hands back resolved paths, but any component can be swapped
+between check and syscall. [`safeio.py`](src/jarvis/servers/safeio.py) does not
+open the path at all — it walks it, opening each directory component with
+`O_DIRECTORY | O_NOFOLLOW` relative to the previous one's fd, then the leaf
+relative to its parent. `O_NOFOLLOW` alone protects only the final component;
+swap an intermediate directory and it sails through.
+
+`ResolvedPath.tail_exists` is consumed, not reimplemented. It travels on the
+`Grant` (`grant.facts("path")`) and picks the open flags:
+
+- **existed at check time** → no `O_CREAT`. Gone now? Refuse, don't recreate.
+- **did not exist** → `O_CREAT | O_EXCL`. Something there now? Refuse, don't
+  overwrite whatever was planted in the window.
+
+Re-statting to decide would be the same race again, which is why the fact
+comes from the check rather than from the executor.
+
+### `shell.run` is the weak one
+
+Read [its docstring](src/jarvis/servers/shell.py) before granting anything.
+No shell interpretation (argv is split and exec'd directly, so `;` `|` `>`
+`$()` are literal arguments), cwd is a checked path argument, environment is
+allowlisted, timeout and output cap enforced. What is *not* enforced: which
+files the command reads or writes. `sh -c 'cat ~/.ssh/id_rsa'` never touches a
+path check. See residual gaps.
+
+### Mutation results
+
+Every load-bearing claim above was mutated and the suite re-run:
+
+| Mutation | Killed |
+|---|---|
+| Tool exceptions propagate instead of being ingested | 4 |
+| stdout/stderr not redirected around the body | 2 |
+| Signature check removed from registration | 3 |
+| Denial path returns without calling `turn.ingest` | 2 |
+| `Ingested` constructible by anyone | 1 |
+| Return value not coerced | 1 |
+| No component walk (leaf-only `O_NOFOLLOW`) | 1 |
+| `O_NOFOLLOW` dropped from the leaf | 1 |
+| `tail_exists` ignored / re-statted at open time | 3 |
+| fd 1 left pointing at the protocol channel | 3 |
+
+One test had to be **split because it passed for the wrong reason**:
+`test_a_new_file_planted_in_the_window_is_refused` planted a *symlink*, so
+`O_NOFOLLOW` refused it and the test survived a mutation that ignored
+`tail_exists` entirely — the exact bug it existed to catch. It is now two
+tests, one planting a regular file (isolating `O_EXCL`) and one planting a
+symlink (isolating `O_NOFOLLOW`).
