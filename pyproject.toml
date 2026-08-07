@@ -10,6 +10,15 @@ jarvis = "jarvis.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0"]
+voice = [
+    "numpy>=2.0",
+    "onnxruntime>=1.20",       # wake word + VAD; ONNX so one wheel covers
+    "openwakeword>=0.6",       #   macOS arm64 and Linux x86_64 alike
+    "silero-vad>=5.1",
+    "faster-whisper>=1.1",
+    "sounddevice>=0.5",        # PortAudio capture and playback
+    "pyobjc-framework-AVFoundation>=10.0 ; sys_platform == 'darwin'",
+]
 
 [build-system]
 requires = ["hatchling"]

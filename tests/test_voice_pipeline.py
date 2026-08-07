@@ -1,0 +1,456 @@
+"""Voice pipeline behaviour: gating, barge-in, speculation, cancellation.
+
+These use the deterministic stand-ins, not the real models. That is the point:
+`ScriptedWake` fires on a chosen frame, `ScriptedVAD` reports a chosen speech
+pattern, `SilentSynthesizer` produces silence proportional to the text. A test
+that depends on whether openWakeWord scores a particular wav above threshold
+is testing the model, not the pipeline, and it fails for reasons nobody can
+act on.
+
+The real models are exercised by `jarvis.voice.bench`, which measures latency
+and is not a pass/fail test — a latency assertion in CI fails on a loaded
+build machine and gets deleted within a month.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+
+import numpy as np
+import pytest
+
+from jarvis.voice.audio import FRAME_SAMPLES, ArraySource, Frame, RingBuffer
+from jarvis.voice.playback import BargeInDetector, NullSpeaker, Player, PlaybackState
+from jarvis.voice.spans import TurnTimer
+from jarvis.voice.stt import ScriptedSTT
+from jarvis.voice.tts import (
+    TTS_SAMPLE_RATE,
+    AudioChunk,
+    SilentSynthesizer,
+    StreamingTTS,
+    sentences,
+)
+from jarvis.voice.vad import (
+    Cancelled,
+    Endpointer,
+    ScriptedVAD,
+    SpeculativeDispatch,
+    State,
+)
+from jarvis.voice.wake import ScriptedWake
+
+
+def frames(count: int, *, loud: bool = False):
+    amplitude = 0.4 if loud else 0.0
+    for index in range(count):
+        yield Frame(
+            samples=np.full(FRAME_SAMPLES, amplitude, dtype=np.float32), index=index
+        )
+
+
+# -- ring buffer ---------------------------------------------------------
+
+
+def test_ring_positions_do_not_restart_with_the_source():
+    """The bug that made turn three's transcript contain turns one and two.
+
+    Two sources both start at frame index 0. A slice keyed on `Frame.index`
+    would pick up the first source's audio; ring positions must not.
+    """
+    ring = RingBuffer()
+    for frame in frames(10):
+        ring.append(frame)
+    boundary = ring.position
+    for frame in frames(5):  # a new source: indices restart at 0
+        ring.append(frame)
+
+    assert len(ring.since(boundary)) == 5
+    assert [f.index for f in ring.since(boundary)] == [0, 1, 2, 3, 4]
+
+
+# -- endpointing ---------------------------------------------------------
+
+
+def drive(endpointer, pattern: str) -> None:
+    """Feed one VAD window per character: '#' speech, '.' silence."""
+    windows = {i for i, ch in enumerate(pattern) if ch == "#"}
+    endpointer._vad.speech_frames = windows
+    # Two frames per 512-sample VAD window at FRAME_SAMPLES=256.
+    for index in range(len(pattern) * 2):
+        endpointer.push(
+            Frame(samples=np.zeros(FRAME_SAMPLES, dtype=np.float32), index=index)
+        )
+
+
+@pytest.fixture
+def events():
+    return {"speculate": 0, "commit": 0, "cancel": 0}
+
+
+@pytest.fixture
+def endpointer(events):
+    return Endpointer(
+        ScriptedVAD(),
+        on_speculate=lambda e: events.__setitem__("speculate", events["speculate"] + 1),
+        on_commit=lambda e: events.__setitem__("commit", events["commit"] + 1),
+        on_cancel=lambda: events.__setitem__("cancel", events["cancel"] + 1),
+    )
+
+
+def test_speech_then_long_silence_speculates_then_commits(endpointer, events):
+    drive(endpointer, "#" * 12 + "." * 20)
+    assert events["speculate"] == 1
+    assert events["commit"] == 1
+    assert events["cancel"] == 0
+
+
+def test_speculation_fires_before_commit_not_with_it(endpointer, events):
+    """The whole design: a short pause starts work, a long one releases it.
+
+    A pause too short to commit must still speculate — otherwise the commit
+    window is dead time and nothing has been gained.
+    """
+    drive(endpointer, "#" * 12 + "." * 8)
+    assert events["speculate"] == 1, "no speculation on the short pause"
+    assert events["commit"] == 0, "committed on a pause that is too short"
+
+
+def test_resumed_speech_cancels_the_speculation(endpointer, events):
+    """The user paused mid-sentence and carried on."""
+    drive(endpointer, "#" * 12 + "." * 8 + "#" * 12 + "." * 20)
+    assert events["cancel"] == 1
+    assert events["commit"] == 1
+
+
+def test_a_cough_is_not_a_turn(endpointer, events):
+    """Below MIN_SPEECH_MS, nothing dispatches at all."""
+    drive(endpointer, "#" * 2 + "." * 20)
+    assert events["speculate"] == 0
+    assert events["commit"] == 0
+
+
+def test_hysteresis_holds_state_through_a_marginal_frame():
+    """One threshold makes the state flap, and flapping cancels speculations
+    that should have survived."""
+    marginal = ScriptedVAD()
+    marginal.probability = lambda w: 0.42  # between the two thresholds
+    endpointer = Endpointer(marginal)
+    endpointer.state = State.SPEECH
+    endpointer._speech_ms = 1000.0
+    for index in range(6):
+        endpointer.push(
+            Frame(samples=np.zeros(FRAME_SAMPLES, dtype=np.float32), index=index)
+        )
+    assert endpointer.state is State.SPEECH, "marginal probability flipped the state"
+
+
+# -- speculation and side effects ----------------------------------------
+
+
+def test_a_cancelled_speculation_runs_no_side_effect():
+    """The invariant that makes cancellation safe.
+
+    Tokens can be thrown away. A sent email cannot. If a speculation could
+    execute a tool, "cancel if the user continues" would be a lie.
+    """
+    dispatch = SpeculativeDispatch()
+    ran = []
+
+    spec = dispatch.begin()
+    dispatch.defer(spec, lambda: ran.append("sent the email"))
+    assert ran == [], "the effect ran at defer time"
+
+    dispatch.cancel()
+    assert ran == [], "a cancelled speculation executed its effect"
+
+
+def test_a_committed_speculation_runs_its_effects_in_order():
+    dispatch = SpeculativeDispatch()
+    ran = []
+    spec = dispatch.begin()
+    dispatch.defer(spec, lambda: ran.append("first"))
+    dispatch.defer(spec, lambda: ran.append("second"))
+
+    for effect in dispatch.commit():
+        effect()
+    assert ran == ["first", "second"]
+
+
+def test_deferring_onto_a_cancelled_speculation_raises():
+    """A worker that keeps going after cancellation must not be able to queue
+    work that a later commit would then run."""
+    dispatch = SpeculativeDispatch()
+    spec = dispatch.begin()
+    dispatch.cancel()
+    with pytest.raises(Cancelled):
+        dispatch.defer(spec, lambda: None)
+
+
+def test_a_new_speculation_supersedes_the_previous_one():
+    dispatch = SpeculativeDispatch()
+    first = dispatch.begin()
+    second = dispatch.begin()
+    assert first.cancelled.is_set()
+    assert second.live
+    assert second.generation > first.generation
+
+
+def test_committing_a_superseded_speculation_yields_nothing():
+    dispatch = SpeculativeDispatch()
+    first = dispatch.begin()
+    dispatch.defer(first, lambda: None)
+    dispatch.begin()  # supersedes
+    assert dispatch.commit() == []
+
+
+# -- sentence chunking ---------------------------------------------------
+
+
+def test_the_first_sentence_is_emitted_before_the_stream_ends():
+    """The entire latency argument. If this buffers to completion, audio
+    cannot start before the response exists."""
+    produced = []
+
+    def slow_tokens():
+        for token in ["The weather is sunny. ", "It will stay that way. "]:
+            produced.append(token)
+            yield token
+
+    stream = sentences(slow_tokens())
+    first = next(stream)
+    assert first == "The weather is sunny."
+    assert len(produced) == 1, "the whole stream was consumed before yielding"
+
+
+def test_abbreviations_do_not_end_a_sentence():
+    out = list(sentences(["Dr. Smith will see you now. Please wait."]))
+    assert out[0] == "Dr. Smith will see you now."
+
+
+def test_a_runaway_sentence_is_broken_rather_than_buffered():
+    """A model emitting a comma-spliced paragraph must not defer all audio."""
+    long_text = "and then " * 60
+    out = list(sentences([long_text]))
+    assert len(out) > 1
+    assert all(len(chunk) <= 260 for chunk in out)
+
+
+def test_tts_streams_chunks_as_they_are_synthesized():
+    synth = SilentSynthesizer(ms_per_char=1.0)
+    tts = StreamingTTS(synth)
+    chunks = list(tts.stream(iter(["One thing here. ", "Two things here. "])))
+    assert [c.text for c in chunks] == ["One thing here.", "Two things here."]
+    assert [c.index for c in chunks] == [0, 1]
+
+
+def test_tts_stops_synthesizing_when_cancelled():
+    synth = SilentSynthesizer(ms_per_char=1.0)
+    cancel = threading.Event()
+
+    def many():
+        for i in range(50):
+            yield f"Sentence number {i} here. "
+
+    stream = StreamingTTS(synth).stream(many(), cancel=cancel)
+    next(stream)
+    cancel.set()
+    list(stream)
+    time.sleep(0.05)
+    assert len(synth.spoken) < 50, "cancellation did not stop the synthesizer"
+
+
+# -- gating and barge-in -------------------------------------------------
+
+
+def chunk(seconds: float, text: str = "hello", amplitude: float = 0.3) -> AudioChunk:
+    return AudioChunk(
+        samples=np.full(int(TTS_SAMPLE_RATE * seconds), amplitude, dtype=np.float32),
+        text=text, index=0,
+    )
+
+
+def test_the_wake_detector_is_gated_during_playback():
+    """Without this the assistant says its own name and wakes itself. It
+    loops, and it is trivially reproducible."""
+    wake = ScriptedWake(fire_at=[])
+    speaker = NullSpeaker(TTS_SAMPLE_RATE)
+    player = Player(speaker, gate=wake.gate, gate_tail_ms=10_000)
+
+    gated_during: list[bool] = []
+
+    class Watching:
+        sample_rate = TTS_SAMPLE_RATE
+
+        def write(self, samples):
+            gated_during.append(wake._gated)
+
+        def stop(self): ...
+        def drain(self): ...
+
+    player = Player(Watching(), gate=wake.gate, gate_tail_ms=10_000)
+    player.play([chunk(0.1)])
+
+    assert gated_during and all(gated_during), "the detector saw playback audio"
+    assert wake._gated, "the gate reopened the instant playback stopped"
+
+
+def test_the_gate_reopens_after_the_tail():
+    wake = ScriptedWake(fire_at=[])
+    player = Player(NullSpeaker(TTS_SAMPLE_RATE), gate=wake.gate, gate_tail_ms=30)
+    player.play([chunk(0.02)])
+    time.sleep(0.15)
+    assert not wake._gated
+
+
+def test_a_gated_detector_cannot_fire_even_on_its_trigger_frame():
+    """Belt and braces: the gate is not just 'we stop calling push'."""
+    wake = ScriptedWake(fire_at=[3])
+    wake.gate(True)
+    for frame in frames(6):
+        assert wake.push(frame) is None
+    assert wake.gated_frames == 6
+
+
+def test_barge_in_stops_playback():
+    state = PlaybackState()
+    speaker = NullSpeaker(TTS_SAMPLE_RATE, realtime=True)
+    player = Player(speaker, gate=lambda closed: None, state=state)
+
+    always_speech = ScriptedVAD()
+    always_speech.probability = lambda w: 1.0
+    detector = BargeInDetector(always_speech, state, on_barge_in=player.interrupt,
+                               min_ms=30)
+
+    def interrupt_soon():
+        time.sleep(0.08)
+        for frame in frames(40, loud=True):
+            detector.push(frame)
+
+    threading.Thread(target=interrupt_soon, daemon=True).start()
+    # Quiet playback so the user's 0.4 exceeds ECHO_RATIO x reference. With a
+    # louder reference the suppression correctly refuses to call this speech —
+    # which is what test_barge_in_ignores_the_assistants_own_echo asserts.
+    completed = player.play([chunk(2.0, amplitude=0.02)])
+
+    assert not completed, "playback ran to completion despite barge-in"
+    assert detector.fired >= 1
+    assert speaker.total_ms < 2000, "the whole chunk was played anyway"
+
+
+def test_barge_in_ignores_the_assistants_own_echo():
+    """The mic hears the speaker. A detector with no echo suppression fires
+    on every word the assistant says."""
+    state = PlaybackState()
+    state.playing = True
+    state.reference_rms = 0.4  # loud playback
+
+    always_speech = ScriptedVAD()
+    always_speech.probability = lambda w: 1.0
+    fired = []
+    detector = BargeInDetector(always_speech, state,
+                               on_barge_in=lambda: fired.append(1), min_ms=30)
+
+    # Mic level typical of echo: below reference * ECHO_RATIO.
+    for frame in frames(60, loud=False):
+        detector.push(Frame(
+            samples=np.full(FRAME_SAMPLES, 0.35, dtype=np.float32), index=frame.index
+        ))
+    assert fired == [], "echo at 0.35 against a 0.4 reference triggered barge-in"
+
+
+def test_barge_in_fires_on_speech_louder_than_the_echo():
+    """Control for the test above: suppression must not suppress everything."""
+    state = PlaybackState()
+    state.playing = True
+    state.reference_rms = 0.05  # quiet playback
+
+    always_speech = ScriptedVAD()
+    always_speech.probability = lambda w: 1.0
+    fired = []
+    detector = BargeInDetector(always_speech, state,
+                               on_barge_in=lambda: fired.append(1), min_ms=30)
+    for frame in frames(60, loud=True):
+        detector.push(frame)
+    assert fired, "real speech over quiet playback did not interrupt"
+
+
+def test_barge_in_needs_persistence_not_one_frame():
+    state = PlaybackState()
+    state.playing = True
+    state.reference_rms = 0.0
+
+    always_speech = ScriptedVAD()
+    always_speech.probability = lambda w: 1.0
+    fired = []
+    detector = BargeInDetector(always_speech, state,
+                               on_barge_in=lambda: fired.append(1), min_ms=200)
+    for frame in frames(2, loud=True):
+        detector.push(frame)
+    assert fired == [], "a single frame cut the assistant off"
+
+
+def test_barge_in_is_inert_when_nothing_is_playing():
+    state = PlaybackState()
+    state.playing = False
+    always_speech = ScriptedVAD()
+    always_speech.probability = lambda w: 1.0
+    fired = []
+    detector = BargeInDetector(always_speech, state,
+                               on_barge_in=lambda: fired.append(1), min_ms=10)
+    for frame in frames(60, loud=True):
+        detector.push(frame)
+    assert fired == []
+
+
+# -- spans ---------------------------------------------------------------
+
+
+def test_marks_default_to_first_wins():
+    timer = TurnTimer("t", clock=iter([0.0, 1.0, 2.0, 3.0]).__next__)
+    timer.mark("wake")
+    timer.mark("wake")
+    assert timer.between("wake", "wake") == 0.0
+
+
+def test_last_wins_marks_track_the_most_recent_occurrence():
+    """`speech_end` fires on every pause, including a mid-sentence breath.
+    Keeping the first turned that breath into a 2-second latency outlier.
+
+    Both policies are exercised on the same tick sequence so the difference
+    is the assertion, not the setup: first-wins reports 2000ms of "system
+    latency" for a turn whose real latency was 1000ms.
+    """
+    def timer_with(last: bool) -> TurnTimer:
+        # The constructor consumes one tick for started_at.
+        ticks = iter([0.0, 1.0, 2.0, 3.0])
+        timer = TurnTimer("t", clock=lambda: next(ticks))
+        timer.mark("speech_end", last=last)   # breath, at t=1
+        timer.mark("speech_end", last=last)   # real end, at t=2
+        timer.mark("first_audio_out")         # at t=3
+        return timer
+
+    assert timer_with(last=True).response_ms == pytest.approx(1000.0)
+    assert timer_with(last=False).response_ms == pytest.approx(2000.0)
+
+
+def test_the_two_totals_are_reported_separately():
+    """wake→audio contains the user's utterance; speech_end→audio does not.
+    Quoting only the first would make a slow system look fine after a long
+    question, and a fast one look broken after a short one."""
+    ticks = iter([0.0, 0.0, 5.0, 6.0, 6.0, 6.0])
+    timer = TurnTimer("t", clock=lambda: next(ticks))
+    timer.mark("wake")
+    timer.mark("speech_end", last=True)
+    timer.mark("first_audio_out")
+    assert timer.wake_to_first_audio_ms == pytest.approx(6000.0)
+    assert timer.response_ms == pytest.approx(1000.0)
+    assert "OVER" in timer.report()
+
+
+def test_the_report_names_the_over_budget_case():
+    ticks = iter([0.0, 0.0, 0.1, 0.2])
+    timer = TurnTimer("t", clock=lambda: next(ticks))
+    timer.mark("speech_end", last=True)
+    timer.mark("first_audio_out")
+    assert "OK" in timer.report()

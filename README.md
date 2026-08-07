@@ -179,6 +179,156 @@ deliberately coarse: once a turn touches untrusted content, every confirm-tier
 action in that turn is treated as potentially attacker-influenced. That
 over-prompts rather than under-prompts, which is the correct direction to err.
 
+## Voice
+
+```bash
+uv pip install -e ".[dev,voice]"
+python -m jarvis.voice.bench --turns 5          # measure
+python -m jarvis.voice.bench --sweep -v         # per-turn span breakdown
+```
+
+Wake word (openWakeWord, ONNX, local) → endpointing (silero-VAD) → STT
+(faster-whisper) → LLM → TTS, streaming end to end. Every stage has a real
+backend and a deterministic stand-in; [the tests](tests/test_voice_pipeline.py)
+use the stand-ins, and [the bench](src/jarvis/voice/bench.py) uses the real
+models. A test that depends on whether a model scores a particular wav above
+threshold is testing the model, and it fails for reasons nobody can act on.
+
+### Endpointing: two thresholds, not one
+
+The naive rule — wait 700ms of silence, then start working — adds 700ms to
+every turn before anything begins. Shortening it makes the assistant interrupt
+people. [`vad.py`](src/jarvis/voice/vad.py) takes neither side:
+
+- **180ms** (`SPECULATE_MS`): a short pause. Not evidence the user finished,
+  just that they might have. Run the whole downstream pipeline — STT final,
+  LLM, TTS — synthesizing into a buffer. **Nothing is played.**
+- **500ms** (`COMMIT_MS`): believable. Release the buffer, which is already
+  synthesized, so audio starts within a few ms.
+- Speech in between → cancel. Tokens discarded, audio discarded, nothing was
+  heard. The user never learns it happened.
+
+Being wrong is cheap and silent; being right saves the whole commit window.
+So guess eagerly.
+
+**Tokens can be thrown away. Side effects cannot.** A speculative turn that
+sent an email has sent it. `SpeculativeDispatch.defer` is the only route to a
+side effect, and the queue runs on commit and is dropped on cancel — so a
+cancelled utterance can never have reached `Broker.authorize`. Without that,
+"cancel if the user continues" would be a lie.
+
+### Hearing itself, and being interrupted
+
+Same cause, opposite treatment. A wake detector must be *confident* — a false
+accept starts a spurious turn. A barge-in detector must be *responsive* — a
+false accept costs a moment of silence. The error costs aren't comparable, so:
+
+- **Wake word: hard-gated** during playback and for 400ms after (speaker
+  output is still in flight to the mic). Fed nothing, state cleared. Without
+  it the assistant says its own name and wakes itself, and it loops.
+- **Barge-in: VAD stays live**, with a reference-power ratio test against the
+  playback signal and a 140ms persistence requirement. Playback is sliced to
+  20ms so an interrupt lands mid-word, not at the end of a sentence.
+
+### Measured latency
+
+Real openWakeWord (scores 0.998 on the test utterance), real silero-VAD, real
+faster-whisper, real AVSpeechSynthesizer, audio delivered at 1x. **The LLM is
+simulated** at a stated TTFT — there's no endpoint wired up — and every number
+attributable to it is labelled.
+
+p50 of 5 turns, `speech_end → first audio`, simulated TTFT 350ms:
+
+| stage | p50 |
+|---|---|
+| `speech_end → speculate` | 160 ms (design constant) |
+| **`speculate → stt_done`** | **560 ms** |
+| `stt_done → first_token` | 375 ms *(simulated)* |
+| `first_token → first_tts_chunk` | 268 ms |
+| `first_tts_chunk → first_audio_out` | 61 ms |
+| **total** | **1427 ms** |
+
+**The dominant stage is Whisper's final decode**, in every configuration
+tested. It is also the one real lever:
+
+| final STT model | `speculate→stt_done` p50 | total p50 |
+|---|---|---|
+| tiny.en | 305 ms | **1170 ms** |
+| base.en | 560 ms | 1427 ms |
+| small.en | 1773 ms | 2631 ms |
+
+All three transcribed the test utterance exactly — but that is clean
+synthesized speech, which is the easy case, so this is not evidence that
+`tiny.en` is accurate enough for real use.
+
+### The 800ms target, and why it needs restating
+
+**Wake-to-first-audio is not a system property.** It contains the user's own
+utterance: `wake → first audio` measured 3471ms p50, of which 1793ms was the
+person talking. A three-second question cannot produce a sub-800ms
+wake-to-audio no matter how fast the system is.
+
+The number a budget can constrain is `speech_end → first audio` — everything
+before is the human, everything after is the system. Both are reported.
+Against that number the system is at **1427ms p50, and misses the 800ms
+target by ~630ms.** The gap is Whisper's final decode plus the LLM.
+Switching the final model to `tiny.en` gets to 1170ms; still over.
+
+To actually reach 800ms: `tiny.en` final (−255ms), start the final decode at
+`speech_end` instead of waiting for `SPECULATE_MS` (−160ms), and an LLM under
+~200ms TTFT. That is roughly 750ms and it is a plan, not a measurement — I
+have not built it.
+
+### Startup cost is not optional
+
+| | first call | warm |
+|---|---|---|
+| AVSpeechSynthesizer | 492 ms | **19 ms** |
+| model load + warm, all stages | 4.3–5.7 s | — |
+
+That 492ms lands on the user's first sentence of the session — the one where
+they decide whether this thing is fast. `warm()` runs at construction and
+throws the audio away. `say(1)` was measured at **840–1420ms per sentence**
+with no way to keep it warm; it cannot meet the target and is not used.
+
+### Three bugs the bench found that review did not
+
+1. **Partial transcription ran on the capture thread.** Whisper took ~200ms
+   every 400ms, so the audio callback stopped consuming frames for a fifth of
+   a second. It distorted every downstream timestamp — the measured
+   `speech_end → speculate` was 1ms instead of the real 160ms, so the
+   *instrumentation was flattering the system by hiding a stall inside a
+   single instant* — and on a live mic it drops input, which is heard as
+   clipped syllables and looks like a bad wake word. Partials now run on a
+   worker, at most one at a time, and a request arriving while one is in
+   flight is dropped rather than queued.
+
+2. **`RingBuffer` sliced on `Frame.index`, which restarts per source.** Turn
+   three's transcript contained turns one and two. The ring now has its own
+   monotonic counter.
+
+3. **The wake-word rearm window also keyed on frame index**, so once the
+   counter went backwards, every subsequent detection was suppressed for the
+   life of the process. Now wall clock.
+
+All three are the same mistake: treating a per-source counter as a global
+clock. All three are now tested.
+
+### Mutation results
+
+| Mutation | Killed |
+|---|---|
+| Cancelled speculation executes its effects | 1 |
+| `defer` skips the cancellation check | 1 |
+| Wake detector not gated during playback | 1 |
+| Echo suppression removed | 1 |
+| Barge-in fires on a single frame | 1 |
+| Interrupt not checked within a chunk | 1 |
+| Sentence splitter buffers the whole stream | 1 |
+| Ring slices on `Frame.index` | 1 |
+
+Each killed exactly one test — the one that claims it.
+
 ## Residual gaps
 
 Listed here rather than in a commit message, because they are properties of
@@ -231,6 +381,34 @@ the answer is process isolation, in Phase 3.
 **`ToolServer.dispatch` is not actually final.** A subclass could override it
 and break every guarantee above. Python has no `final`, and the tests assert
 current subclasses do not — which is a check on this repo, not on yours.
+
+**There is no acoustic echo cancellation.** Barge-in uses a reference-power
+ratio test, not an adaptive filter: no delay estimation, no double-talk
+detector. On a loud speaker in a reverberant room it will let echo through and
+the assistant will interrupt itself. Headphones or a modest volume make it
+adequate. The real fix is WebRTC's APM or speexdsp's canceller with the
+capture and playback streams sample-aligned on one clock, which is real work.
+`ECHO_RATIO` was tuned by ear on one laptop; it is a knob, not a constant.
+
+**The voice pipeline cannot own the main thread on macOS.** AVSpeechSynthesizer
+delivers buffer callbacks only to its owner's run loop — measured at 42ms and
+114 buffers on the main thread versus 3000ms and *zero* on a worker. So the
+pipeline runs on a background thread and the main thread pumps. Any future
+host embedding this has to respect that inversion, and getting it wrong looks
+like "TTS is slow" rather than "TTS never ran".
+
+**The bench's LLM is simulated.** Every latency number attributable to it is
+labelled and swept rather than picked. Substituting a real client is a
+one-line change; until someone does, the end-to-end total is an estimate with
+one estimated term in it.
+
+**Voice latency is not asserted in CI.** A latency assertion fails on a loaded
+build machine and gets deleted within a month. The bench is a tool you run,
+not a test that guards. Nothing currently prevents a regression here.
+
+**Wake-word accuracy is untested.** The bench feeds synthesized speech, which
+is the easy case. There is no false-accept-rate measurement against household
+noise, and `DEFAULT_THRESHOLD = 0.6` is a guess, not a tuned value.
 
 ## Permission tiers
 
