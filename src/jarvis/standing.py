@@ -57,10 +57,34 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+import enum
+
 from jarvis.errors import Denied
 from jarvis.paths import is_contained
 from jarvis.tiers import Origin
 from jarvis.provenance import TurnContext
+
+class Authority(enum.Enum):
+    """Who is asking for a standing grant.
+
+    A standing grant converts every future instance of an action into no
+    prompt at all. That is a policy change rather than an action, and the
+    argument that a spoken confirmation token is deliberate enough to
+    authorise *one* thing does not extend to authorising a class of things
+    indefinitely — the person is not looking at a list of what they are
+    about to stop being asked about.
+
+    So the voice channel cannot create one. `VoiceApprovalGate` additionally
+    holds no reference to `StandingGrants`, so this enum is the second of two
+    independent reasons rather than the only one.
+    """
+
+    MANUAL = "manual"
+    """A human at a keyboard, having read the scope."""
+
+    VOICE = "voice"
+    """Spoken. Refused for standing grants; fine for one-shot approvals."""
+
 
 DEFAULT_TTL_SECONDS = 3600.0
 
@@ -166,6 +190,7 @@ class StandingGrants:
         reason: str,
         path_prefix: Path | None = None,
         ttl: float = DEFAULT_TTL_SECONDS,
+        authority: Authority = Authority.MANUAL,
     ) -> StandingGrant:
         """Create a standing grant.
 
@@ -174,8 +199,16 @@ class StandingGrants:
         be called because the assistant judged the repetition annoying.
 
         Refused outright on a detached session, so a background turn cannot
-        re-grant what its own arrival revoked.
+        re-grant what its own arrival revoked, and refused outright for the
+        voice channel — see `Authority`.
         """
+        if authority is not Authority.MANUAL:
+            raise Denied(
+                f"a standing grant cannot be created by {authority.value}; "
+                f"it is a policy change and needs a human at a keyboard who "
+                f"can see the scope they are granting",
+                rule="standing.authority",
+            )
         if not self._attended:
             raise Denied(
                 f"session {self.session_id} is no longer attended "

@@ -329,6 +329,148 @@ clock. All three are now tested.
 
 Each killed exactly one test — the one that claims it.
 
+## Voice and the trust boundary
+
+Typing "y" is a deliberate act by a person at a keyboard. Saying "yes" is not
+comparable. Four things differ about the voice channel and each needs its own
+answer ([approvals.py](src/jarvis/voice/approvals.py)):
+
+| | |
+|---|---|
+| the token is cheap | "yes", "sure", "okay", "do it" occur constantly in ordinary speech |
+| the channel is shared | anyone within earshot can speak, including a television |
+| the transcript is a guess | Whisper always returns its best guess; on a half-heard syllable it confidently emits a short common word, and "yes" is the most common short word there is |
+| **the assistant has a mouth** | the prompt is spoken through a speaker the microphone can hear |
+
+### The token
+
+Per-prompt random word from a phonetically distinct list, after the fixed word
+"confirm": *"To approve, say: confirm PARAGON."*
+
+- **Random per prompt** — a recording of a previous approval is useless, and
+  an attacker who can inject audio cannot prepare the phrase, because it did
+  not exist until the prompt was rendered.
+- **Not an affirmation** — reflexively saying "yes, go ahead" approves
+  nothing. An utterance you cannot produce by accident is the only kind that
+  demonstrates deliberateness.
+- **Pairwise edit distance ≥ 3**, asserted by test, so adding a
+  near-collision to the wordlist fails the suite instead of quietly weakening
+  the channel.
+
+**Matching is exact.** No fuzzy matching, no "sounds like". Fuzziness trades
+false rejects for false accepts and those costs are not comparable: a reject
+costs one re-prompt, an accept sends the mail. Since exactly one token is
+valid at a time, refusing a near-miss cannot confuse token A for token B.
+
+### Confidence
+
+`MIN_CONFIDENCE = 0.75`, well above what an ordinary command needs, plus a
+`no_speech_prob` ceiling. Below either: **refuse and re-prompt**. There is no
+branch that falls back to a looser match.
+
+The check runs **before** the token comparison — not for speed, but so that no
+code path exists in which a low-confidence utterance is tested against the
+token and found to match. `test_a_low_confidence_utterance_never_reaches_the_token_comparison`
+spies on the comparison function and asserts it was never called; it is the
+only test that dies when the two branches are reordered.
+
+### The assistant approving itself
+
+The prompt says the token out loud. The microphone hears the speaker. Without
+a guard, `speak("...say confirm PARAGON")` is followed by a transcript reading
+"confirm paragon" and the action executes with **no human involved at all**.
+
+So the gate does not listen when armed. It listens from `listen_from` — end of
+playback plus a 400ms tail for output still in flight — and any utterance
+whose *audio began* before that is refused as ECHO however well it matches.
+An echo does not burn an attempt, because it was not the user's answer.
+
+### What voice cannot do
+
+- **`never` tier** — the broker refuses it for every caller before a prompt
+  exists. `arm()` checks anyway, so this module is safe to read on its own.
+- **New standing grants** — a standing grant converts every future instance
+  of an action into no prompt at all. That is a policy change, and "a spoken
+  token is deliberate enough to authorise one thing" does not extend to
+  authorising a class of things indefinitely by a person who cannot see the
+  scope. Two independent reasons: the gate holds no reference to
+  `StandingGrants`, and `StandingGrants.add` refuses `Authority.VOICE`.
+
+### `guard()`, and the mistake it exists to prevent
+
+Assembled by hand the flow has a failure mode that reads fine: authorize,
+catch `ApprovalRequired`, arm, listen, offer — and then **execute on
+`Outcome.APPROVED` instead of re-authorizing**. That skips the kill switch,
+the path checks and the tier dispatch, every one of which can have changed
+while the user was being asked. `guard()` returns only a `Grant`, and the only
+way to get one is the second `authorize` call. Tested by engaging the kill
+switch mid-prompt.
+
+### Mutation results
+
+| Mutation | Killed |
+|---|---|
+| Confidence check removed | 9 |
+| `MIN_CONFIDENCE` lowered to 0 | 8 |
+| Echo guard removed | 3 |
+| **Confidence checked *after* the token match** | **1** |
+| `no_speech_prob` ignored | 1 |
+| Fuzzy (prefix) token matching | 1 |
+| Fixed token instead of per-prompt random | 1 |
+| Partial transcripts accepted | 1 |
+| `never`-tier check removed from `arm` | 1 |
+| Voice permitted to create standing grants | 1 |
+| `guard()` skips re-authorization | 1 |
+
+## What breaks first in Phase 3, when the overlay client lands
+
+Predictions, with the ones I could check actually checked.
+
+**1. The audit hash chain — verified broken.** Two `AuditLog` writers race
+between `_last_hash()` and the append: both read the same `prev`, both write
+it, and verification fails. Reproduced with two instances on one file — the
+chain broke at **line 4 of 80**. Everything else about the log survives
+concurrency (`O_APPEND` keeps lines intact); it is specifically the
+tamper-evidence that silently stops working, which is the worst way for it to
+fail because `jarvis audit --verify` will report tampering that did not
+happen, and you will learn to ignore it. Needs an exclusive lock across the
+read-then-append, or a single writer process.
+
+**2. Session identity has no cross-process representation.** `StandingGrants`
+is deliberately in-memory — "no file, so nothing survives a restart and
+nothing to steal off disk". With an overlay in a second process, the voice
+session and the overlay session are necessarily different sessions, so a
+grant made in one is invisible to the other. Step 0's rule ("background work
+gets its own `StandingGrants`") stops being a wiring convention and becomes a
+distributed-systems problem. The honest options are one owning process, or
+giving up the no-file property — and the second forfeits an argument the
+design currently makes.
+
+**3. `TurnContext.taint` does not serialize.** `Approval` is bound to
+`turn_id` and `args_digest`, both strings, so approvals cross a process
+boundary fine. Taint does not: it is a list of objects in one process's
+memory. An overlay that initiates an action reports a turn that looks clean
+regardless of what the voice process ingested — the boundary fails **open**,
+and it fails open silently. This is the one I would fix first on security
+grounds even though the audit chain breaks sooner.
+
+**4. Two things both want the main thread.** AVSpeechSynthesizer delivers
+buffer callbacks only to its owner's run loop (42ms/114 buffers on main;
+3000ms/**zero** on a worker). A Cocoa or Qt overlay wants `NSApplication`'s
+run loop on the same thread. This collides immediately and loudly, which
+makes it the least dangerous item here.
+
+**Checked and does *not* break:** I expected the echo guard's timestamps to be
+incomparable across processes. They are not — `time.monotonic()` is
+system-wide on macOS and Linux, verified by comparing a parent and a
+subprocess (21ms apart). The guard survives a local overlay. It would break
+for a *remote* overlay, where the fix is to pass audio timestamps as frame
+positions rather than clock readings.
+
+**Unchanged and fine:** the kill switch is a file, so it already works across
+processes — engaging it stops the overlay for the same reason it stops
+everything else.
+
 ## Residual gaps
 
 Listed here rather than in a commit message, because they are properties of
@@ -409,6 +551,31 @@ not a test that guards. Nothing currently prevents a regression here.
 **Wake-word accuracy is untested.** The bench feeds synthesized speech, which
 is the easy case. There is no false-accept-rate measurement against household
 noise, and `DEFAULT_THRESHOLD = 0.6` is a guess, not a tuned value.
+
+**The approval gate is not wired into `VoicePipeline`.** `guard()` is a
+complete, tested flow and `SpeculativeDispatch.defer` is the hook it belongs
+on, but nothing currently connects them: the pipeline has no
+"awaiting-approval" listening state, so a confirm-tier action arising from a
+voice turn still has to be approved by whatever host drives the pipeline. The
+seam is tested; the pipeline integration is not written. This is the largest
+gap in Phase 2 and the first thing to do next.
+
+**Voice approval confidence is Whisper's `avg_logprob`, which is not a
+calibrated probability.** `MIN_CONFIDENCE = 0.75` is a threshold on
+`exp(mean(avg_logprob))` — monotonic with the model's certainty, but it does
+not mean "75% likely correct", and it shifts with model size and audio length.
+It is used in the safe direction (refusing) and it has never been calibrated
+against a labelled set. Treat the number as an ordering, not a probability.
+
+**Anyone within earshot can approve.** The gate establishes that *a human*
+deliberately said the token; it does not establish *which* human. There is no
+speaker identification. Someone standing next to you, or a person on a
+recording played after the prompt was rendered, can approve. Voice
+verification is the fix and it is not here.
+
+**Nothing rate-limits prompting.** A model that proposes confirm-tier actions
+in a loop produces a stream of spoken prompts. `MAX_ATTEMPTS` bounds attempts
+within one approval, not approvals within a session.
 
 ## Permission tiers
 
