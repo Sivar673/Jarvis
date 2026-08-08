@@ -422,7 +422,108 @@ switch mid-prompt.
 | Voice permitted to create standing grants | 1 |
 | `guard()` skips re-authorization | 1 |
 
-## What breaks first in Phase 3, when the overlay client lands
+## The broker is a service
+
+Phase 3 adds a second process, and all three cross-process defects predicted
+below fire the moment it exists. They are not three problems. They are one —
+*state that has to be shared was living in whichever process touched it first*
+— so there is one fix: [the broker moves behind a unix socket](src/jarvis/service/server.py).
+
+| defect | why the service fixes it |
+|---|---|
+| taint didn't cross processes, failing **open** | one `TurnRegistry`; taint is looked up by `turn_id`, never sent |
+| two `AuditLog` writers raced | one `AuditLog` behind one lock |
+| two processes were two sessions | one `StandingGrants`, still in memory — the no-file property survives |
+
+**The alternative, stated because it exists.** Files plus locking fixes all
+three too: `flock` around the audit read-then-append, a taint file keyed by
+turn, a session file. Rejected for three reasons, not one — taint on disk
+becomes a durable log of every URL and path the assistant has read, which is
+the store Phase 1 argued against keeping; `flock` is advisory and breaks on
+NFS-mounted homes; and it is three lock protocols to get right instead of one
+process boundary. It would work. It is worse.
+
+**The topology is also partly forced.** AVSpeechSynthesizer delivers callbacks
+only to its owner's run loop (measured: 42ms/114 buffers on main, 3000ms/zero
+on a worker) and a Tauri UI wants that same thread. One process was already
+hard.
+
+**Latency is not an objection.** Unix-socket round trip measured at **26µs** —
+about 0.1ms per voice turn against a 560ms speech-to-text stage.
+
+### What it cost, and what replaced it
+
+In-process, **the type system was the enforcement**: holding a `Grant` proved
+authorization because `Broker.authorize` was the only constructor. Across a
+wire that is gone. A serialized grant is a JSON object and a client that can
+write `{"tier": "auto"}` can write anything.
+
+So the grant does not travel. [Handles](src/jarvis/service/handles.py) do:
+
+- **Unguessable** — 128 bits from `secrets`. The least interesting property;
+  nobody brute-forces a socket.
+- **Connection-bound** — redeemable only on the connection that asked. *This
+  is the one that matters*, because the realistic attack on a bearer token is
+  theft, and everything here runs as one uid. A stolen handle is inert.
+- **Single-use** — replay dies at redemption.
+- **Never logged, never in an error string.** Phase 2's ingest chokepoint
+  feeds tool results *and error messages* to the model. A handle in a log line
+  is a capability handed to the component this system exists to contain. The
+  audit log omits it, refusals are generic (`"handle is not redeemable"`), and
+  the specific reason goes only to `.audit_reason`. `redact()` catches the one
+  someone adds later.
+
+Redemption also **re-checks the kill switch**. The window between authorize
+and redeem is exactly when someone reaching for the switch is likely to hit it.
+
+**What the socket does not buy.** It is `0600` and the peer uid is checked,
+which authenticates the *user*, never the *program*: the broker cannot
+distinguish the overlay from anything else you run, including whatever
+`shell.run` starts. Not a regression — `shell.run` could already touch the
+filesystem directly and gains nothing by asking — but peer-uid is not program
+identity. Code-signature checks on the peer pid would fix it; not implemented.
+
+### Mutation results
+
+| Mutation | Killed |
+|---|---|
+| Turn rebuilt per call (taint no longer shared) | 4 |
+| No lock around the handler (single-writer serialization removed) | 1 |
+| Handle not bound to its connection | 2 |
+| Handle redeemable more than once | 2 |
+| Handles not dropped when the connection closes | 1 |
+| Kill switch not re-checked at redemption | 1 |
+
+**Two tests were passing for the wrong reason and were rewritten.** Both were
+found by mutation, not review:
+
+- `test_a_handle_redeems_once` went through the service, where `Grant.consume()`
+  has its *own* replay check — so it passed even with the handle table's check
+  removed. Real defence in depth, but the test's name claimed a property it
+  wasn't exercising. Now also tested directly against `HandleTable` with a
+  stand-in grant that has no consume-once behaviour.
+- `test_handles_die_with_their_connection` passed because a later client gets
+  a different connection id and is refused by *binding*, not by the drop. So
+  `drop_connection` is **subsumed** as a security control — it is memory
+  hygiene, and the README says so rather than counting it as a defence.
+
+### Two bugs in the peer check, one masking the other
+
+`socket.SOL_LOCAL` does not exist in Python on macOS, so the peer check raised
+`AttributeError` — **which killed the accept loop and turned the service into
+a black hole**: it held the socket, accepted nothing, and said nothing, and
+clients hung until their own timeouts. Underneath that, the struct unpack took
+`xucred.cr_version` (always 0) as the uid, so every connection would have been
+refused anyway. Both fixed; the accept loop now contains and audits
+per-connection failures, because a listener that dies silently is worse than
+one that refuses loudly.
+
+## What breaks first in Phase 3 — the predictions, and what happened
+
+> **Resolved in Phase 3 Step 1.** Predictions 1–3 were correct and are
+> fixed by the broker service above; prediction 4 is still open. The
+> original text is kept because a prediction is only worth anything if
+> you can go back and check it.
 
 Predictions, with the ones I could check actually checked.
 

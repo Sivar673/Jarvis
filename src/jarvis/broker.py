@@ -112,6 +112,13 @@ class Grant:
     issued_at: float
     expires_at: float
     path_facts: dict[str, ResolvedPath] = field(default_factory=dict)
+    via: str = ""
+    """How authorization was reached: auto, in_turn_approval, standing_grant.
+
+    Recorded on the grant as well as in the audit log so the service can
+    report it without re-deriving it. A client that sees `standing_grant`
+    knows no human was asked for *this* call."""
+
     _used: list[bool] = field(default_factory=lambda: [False], repr=False)
     _mint: Any = None
 
@@ -237,7 +244,8 @@ class Broker:
             # the boundary below. The origin is still logged so an inferred
             # read burst is greppable after the fact.
             record("granted", rule=rule, tier=tier.value)
-            return self._issue(request, resolved_args, tier, rule, turn, path_facts)
+            return self._issue(request, resolved_args, tier, rule, turn, path_facts,
+                               via="auto")
 
         # CONFIRM.
         needs_fresh = turn.requires_fresh_approval(request.origin, args_tainted)
@@ -247,7 +255,8 @@ class Broker:
         #     the prompt and said yes anyway.
         if turn.find_approval(args_digest) is not None:
             record("granted", rule=rule, tier=tier.value, via="in_turn_approval")
-            return self._issue(request, resolved_args, tier, rule, turn, path_facts)
+            return self._issue(request, resolved_args, tier, rule, turn, path_facts,
+                               via="in_turn_approval")
 
         # 7b. Standing grant. THIS is where the trust boundary bites:
         #     StandingGrants.find returns None whenever fresh approval is
@@ -262,7 +271,8 @@ class Broker:
         if standing is not None:
             record("granted", rule=rule, tier=tier.value, via="standing_grant",
                    standing=standing.describe())
-            return self._issue(request, resolved_args, tier, rule, turn, path_facts)
+            return self._issue(request, resolved_args, tier, rule, turn, path_facts,
+                               via="standing_grant")
 
         prompt = ApprovalPrompt(
             tool=request.tool,
@@ -335,6 +345,7 @@ class Broker:
         rule: str,
         turn: TurnContext,
         path_facts: dict[str, ResolvedPath],
+        via: str = "",
     ) -> Grant:
         now = time.time()
         return Grant(
@@ -347,6 +358,7 @@ class Broker:
             issued_at=now,
             expires_at=now + GRANT_TTL_SECONDS,
             path_facts=path_facts,
+            via=via,
             _mint=_MINT,
         )
 
