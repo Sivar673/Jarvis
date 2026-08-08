@@ -422,6 +422,67 @@ switch mid-prompt.
 | Voice permitted to create standing grants | 1 |
 | `guard()` skips re-authorization | 1 |
 
+## Voice actions: executing what was asked for
+
+Phase 2 built `guard()` and `SpeculativeDispatch.defer` and never connected
+them. They are connected now: a spoken request produces a `ToolCall`, which is
+deferred through speculation, authorized at commit, approved by voice, and
+handed to an executor as a `Grant`.
+
+A responder yields a mix of text and `ToolCall`. `_split_effects` routes them
+differently and that asymmetry *is* the safety property:
+
+- **text → TTS immediately.** It can be thrown away, so there is no reason to
+  hold it. Streaming survives; the split is a generator, not a two-pass scan.
+- **`ToolCall` → `dispatch.defer`.** Held until the endpoint is confirmed. A
+  cancelled speculation drops them, so an action the user talked over never
+  reached `Broker.authorize` and never happened.
+
+`TurnResult.dropped_tool_calls` counts those. **Non-zero is the system
+working**, not failing. Phase 2 asserted the count was zero, which was only
+true because nothing could defer yet.
+
+### A second listening state
+
+`State.AWAITING_APPROVAL` exists because Phase 2 had exactly one listening
+mode. Two consequences, both tested:
+
+- **Approval frames never reach the command endpointer.** Otherwise "confirm
+  paragon" becomes the next user request.
+- **Barge-in is off while an approval prompt plays.** Everywhere else the user
+  may cut the assistant off mid-word. Not here: the prompt is reading out the
+  concrete arguments of the action, and interrupting it means approving
+  something you did not hear described. This is the one place informed consent
+  beats interruptibility, and it is a deliberate cost.
+
+`ApprovalListener` stamps each utterance with the **wall-clock instant the
+audio began**, because that is what the gate's echo guard compares against.
+An audio timestamp would be the wrong clock and the guard would silently start
+accepting the assistant's own voice.
+
+### Nothing reaches an executor without a Grant
+
+`_execute` goes through `guard()`, which returns a Grant or raises — the
+pipeline never sees an `Outcome.APPROVED` and acts on it. A pipeline with a
+responder that emits tool calls but no gate raises rather than silently
+dropping the action *or* silently running it.
+
+### Mutation results
+
+| Mutation | Killed |
+|---|---|
+| Tool calls dropped instead of deferred | 2 |
+| Refused approval still reaches the executor | 1 |
+| Approval audio also fed to the command endpointer | 2 |
+| Approval utterance stamped with audio time | 1 |
+| Gateless pipeline drops tool calls silently | 1 |
+
+**One more test was passing for the wrong reason.**
+`test_approval_frames_do_not_reach_the_command_endpointer` passed because
+`_listening` was False, not because of state routing — the endpointer was
+unreachable either way. Found by mutation; the test now sets `_listening` so
+it exercises the path it names.
+
 ## The broker is a service
 
 Phase 3 adds a second process, and all three cross-process defects predicted
@@ -653,13 +714,8 @@ not a test that guards. Nothing currently prevents a regression here.
 is the easy case. There is no false-accept-rate measurement against household
 noise, and `DEFAULT_THRESHOLD = 0.6` is a guess, not a tuned value.
 
-**The approval gate is not wired into `VoicePipeline`.** `guard()` is a
-complete, tested flow and `SpeculativeDispatch.defer` is the hook it belongs
-on, but nothing currently connects them: the pipeline has no
-"awaiting-approval" listening state, so a confirm-tier action arising from a
-voice turn still has to be approved by whatever host drives the pipeline. The
-seam is tested; the pipeline integration is not written. This is the largest
-gap in Phase 2 and the first thing to do next.
+**~~The approval gate is not wired into `VoicePipeline`.~~** Closed in Phase 3
+Step 2 — see [Voice actions](#voice-actions-executing-what-was-asked-for).
 
 **Voice approval confidence is Whisper's `avg_logprob`, which is not a
 calibrated probability.** `MIN_CONFIDENCE = 0.75` is a threshold on
