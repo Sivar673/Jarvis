@@ -1,0 +1,58 @@
+/* Deliberately plain. The overlay sits over whatever you were working in, so
+   it should read as a system surface rather than compete with the app behind
+   it. Dark, translucent, no chrome. */
+:root { color-scheme: dark; }
+* { box-sizing: border-box; }
+body {
+  margin: 0; font: 13px/1.45 -apple-system, BlinkMacSystemFont, sans-serif;
+  background: transparent; color: #e8e8ea; user-select: none;
+}
+#overlay {
+  margin: 8px; padding: 14px 16px; border-radius: 12px;
+  background: rgba(28, 28, 32, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.45);
+}
+#overlay.hidden { display: none; }
+#status { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;
+          color: #8a8a94; margin-bottom: 6px; }
+#transcript { font-size: 15px; min-height: 1.4em; }
+#transcript.partial { color: #9a9aa4; }
+#cost { margin-top: 8px; font-size: 11px; color: #8a8a94; }
+
+.tool { margin-top: 8px; padding: 8px 10px; border-radius: 8px;
+        background: rgba(255, 255, 255, 0.04); }
+.tool.running { border-left: 2px solid #d8a657; }
+.tool.ok      { border-left: 2px solid #6fb56f; }
+.tool.failed  { border-left: 2px solid #cc6666; }
+.tool-name { font-weight: 600; }
+.tool-tier { margin-left: 8px; font-size: 11px; color: #8a8a94; }
+.tool-summary { margin-top: 4px; font-size: 12px; color: #b0b0ba;
+                white-space: pre-wrap; }
+
+.arg { display: flex; gap: 8px; font-size: 12px; margin-top: 2px; }
+.arg-key { color: #8a8a94; min-width: 72px; }
+/* Arguments are attacker-influenced text. Wrap and clamp them so a long or
+   newline-stuffed value cannot push the buttons off screen — a dialog whose
+   Approve button has been shoved out of view is its own kind of attack. */
+.arg-value { color: #e8e8ea; word-break: break-all; white-space: pre-wrap;
+             max-height: 5.6em; overflow: hidden; }
+
+.approval-card { margin-top: 12px; padding: 12px; border-radius: 10px;
+                 background: rgba(216, 166, 87, 0.10);
+                 border: 1px solid rgba(216, 166, 87, 0.35); }
+.approval-title { font-weight: 600; margin-bottom: 6px; }
+.approval-tool { font-family: ui-monospace, SFMono-Regular, monospace;
+                 font-size: 12px; color: #d8a657; }
+.approval-args { margin-top: 8px; }
+.approval-reason { margin-top: 8px; font-size: 12px; color: #b0b0ba; }
+.approval-taint { margin-top: 8px; padding: 8px; border-radius: 6px;
+                  background: rgba(204, 102, 102, 0.12); font-size: 12px; }
+.taint-head { color: #e0a0a0; }
+.taint-source { color: #b0b0ba; word-break: break-all; }
+.approval-buttons { margin-top: 10px; display: flex; gap: 8px; }
+button { font: inherit; padding: 6px 14px; border-radius: 6px; cursor: pointer;
+         border: 1px solid rgba(255, 255, 255, 0.15); color: #e8e8ea;
+         background: rgba(255, 255, 255, 0.06); }
+button.approve { background: rgba(216, 166, 87, 0.22);
+                 border-color: rgba(216, 166, 87, 0.5); }

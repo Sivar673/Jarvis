@@ -1,0 +1,238 @@
+"""The overlay's contract, checked statically.
+
+The overlay is Rust and JavaScript, so most of it cannot be tested from the
+Python suite. What *can* be tested is the part that matters: the rules it must
+not break. These are blunt source checks, and blunt is right — each of these
+is a property of a whole file, and a reviewer will not notice the one line
+that breaks it three months from now.
+
+Two rules:
+
+  1. **Nothing from an event is inserted as markup.** Tool arguments are
+     model-influenced by nature; `mail.send(to=…)` must display whatever the
+     model asked for because that *is* the action. The only thing between an
+     argument value and a forged dialog is that values cannot escape their
+     slot.
+
+  2. **The overlay holds no policy.** No tier logic, no local decision about
+     what is allowed. If that starts accumulating, the overlay becomes a place
+     where the meaning of an approval can differ from the broker's.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+OVERLAY = Path(__file__).resolve().parents[1] / "overlay"
+APP_JS = OVERLAY / "src" / "app.js"
+INDEX = OVERLAY / "src" / "index.html"
+MAIN_RS = OVERLAY / "src-tauri" / "src" / "main.rs"
+CONFIG = OVERLAY / "src-tauri" / "tauri.conf.json"
+
+
+def code_only(source: str) -> str:
+    """Strip comments so a rule can be stated in prose without tripping itself.
+
+    The first version of these checks searched raw source, so the comment
+    saying "never use innerHTML" failed the innerHTML test. A rule you cannot
+    write down next to the code it governs is a rule that gets forgotten.
+    """
+    source = re.sub(r"/\*.*?\*/", "", source, flags=re.S)
+    return "\n".join(
+        line for line in source.splitlines()
+        if not line.lstrip().startswith("//")
+    )
+
+
+def test_the_overlay_exists():
+    for path in (APP_JS, INDEX, MAIN_RS, CONFIG):
+        assert path.exists(), f"{path} is missing"
+
+
+# -- rule 1: no markup injection -----------------------------------------
+
+
+@pytest.mark.parametrize(
+    "forbidden",
+    ["innerHTML", "outerHTML", "insertAdjacentHTML", "document.write",
+     "eval(", "new Function("],
+)
+def test_the_renderer_cannot_inject_markup(forbidden):
+    """An argument value reaching any of these is a dialog the model wrote."""
+    source = code_only(APP_JS.read_text())
+    assert forbidden not in source, (
+        f"{forbidden} in app.js — an event payload could reach it, and tool "
+        f"arguments are model-influenced by construction"
+    )
+
+
+def test_values_go_in_through_text_content():
+    """Positive control for the rule above: it is not passing because the
+    renderer draws nothing."""
+    source = APP_JS.read_text()
+    assert source.count("textContent") >= 5
+
+
+def test_the_page_has_a_content_security_policy():
+    """Defence in depth. If a markup-injection bug is ever introduced, an
+    inline-script CSP is what stops it becoming code execution."""
+    html = INDEX.read_text()
+    assert "Content-Security-Policy" in html
+    assert "script-src 'self'" in html
+
+    config = json.loads(CONFIG.read_text())
+    csp = config["app"]["security"]["csp"]
+    assert "script-src 'self'" in csp
+    assert "unsafe-inline" not in csp
+    assert "unsafe-eval" not in csp
+
+
+def test_no_remote_origins_are_reachable():
+    """The overlay talks to one unix socket through Rust and nothing else."""
+    source = code_only(APP_JS.read_text())
+    for scheme in ("http://", "https://", "ws://", "wss://"):
+        assert scheme not in source, f"{scheme} in app.js"
+    assert "fetch(" not in source
+    assert "XMLHttpRequest" not in source
+
+
+# -- rule 2: no policy in the client -------------------------------------
+
+
+@pytest.mark.parametrize(
+    "forbidden",
+    ["Tier.", "tier ===", "tier ==", 'tier === "never"', "policy",
+     "standing_grant", "grant"],
+)
+def test_the_overlay_makes_no_policy_decisions(forbidden):
+    """It renders `prompt.tier` as a label. It must not branch on it.
+
+    The moment the overlay decides that some tier does not need a dialog, or
+    that some tool is safe, there are two policies and only one of them is
+    audited.
+    """
+    source = code_only(APP_JS.read_text())
+    assert forbidden not in source, f"policy-shaped code in app.js: {forbidden!r}"
+
+
+def test_the_overlay_never_holds_a_handle():
+    """Handles are capabilities. The overlay approves by digest and the broker
+    looks up its own prompt — there is no reason for a renderer to hold one.
+
+    Checked at the wire, not by grepping for the word. Two earlier versions
+    of this test cried wolf — first on `handlers`, then on Tauri's own
+    `app.handle()`, which is an application handle and has nothing to do with
+    capabilities. A check that fires on unrelated code gets deleted, so this
+    one asserts the thing that actually matters: no `handle` field crosses the
+    boundary in either direction, and the overlay never redeems.
+    """
+    for path in (APP_JS, MAIN_RS):
+        source = code_only(path.read_text())
+        assert '"handle"' not in source, f'"handle" key in {path.name}'
+        assert "redeem" not in source, f"{path.name} redeems a handle"
+
+
+def test_approval_sends_only_a_turn_and_a_digest():
+    """The overlay names a prompt; it never describes one.
+
+    If it sent a prompt, the broker would have to trust the description — and
+    a tampered overlay could then show one action and approve another.
+    """
+    source = APP_JS.read_text()
+    match = re.search(r"pendingApproval\s*=\s*\{(.*?)\}", source, re.S)
+    assert match, "could not find where the overlay records a pending approval"
+    body = match.group(1)
+    assert "turn_id" in body and "args_digest" in body
+    for leaked in ("args:", "tool:", "reason:", "tier:"):
+        assert leaked not in body, (
+            f"the overlay is carrying {leaked!r} into its approve call; it "
+            f"should name the prompt, not describe it"
+        )
+
+
+def test_the_rust_side_forwards_events_without_reshaping_them():
+    source = code_only(MAIN_RS.read_text())
+    assert 'app.emit("broker-event"' in source
+    # A filter or rewrite here would make the overlay a place where an
+    # approval's meaning can change.
+    assert "serde_json::Value" in source
+
+
+# -- the panel must not steal focus --------------------------------------
+
+
+def test_the_window_is_configured_not_to_take_focus():
+    """The overlay appears while you are typing in another application. If it
+    takes key focus it eats the keystroke and moves your caret."""
+    config = json.loads(CONFIG.read_text())
+    window = config["app"]["windows"][0]
+    assert window["focus"] is False
+    assert window["decorations"] is False
+    assert window["skipTaskbar"] is True
+    assert window["alwaysOnTop"] is True
+
+
+def test_the_app_is_an_accessory_and_a_non_activating_panel():
+    """Note what this test cannot tell you, because it did not.
+
+    An earlier version passed while the behaviour was completely broken.
+    `NSWindowStyleMaskNonactivatingPanel` is only honoured on an `NSPanel`;
+    Tauri makes an `NSWindow`, and setting the bit on one is not an error —
+    AppKit logs "NSWindow does not support nonactivating panel styleMask
+    0x80", drops the bit, and carries on. The overlay took focus, ate
+    keystrokes, and every grep-the-source assertion still passed, because the
+    code *tried*.
+
+    Found by running the binary against a live broker and reading stderr. So
+    what is asserted now is the class swap that makes the bit legal, and the
+    read-back that turns "I set a flag" into "the flag is set" at runtime.
+    """
+    source = code_only(MAIN_RS.read_text())
+    assert "ActivationPolicy::Accessory" in source, "the app would take a Dock icon"
+    assert "NON_ACTIVATING" in source
+    assert "setStyleMask" in source
+    assert "object_setClass" in source and 'AnyClass::get("NSPanel")' in source, (
+        "the style mask is being set on an NSWindow, where AppKit will drop it"
+    )
+    assert "FOCUS WARNING" in MAIN_RS.read_text(), (
+        "nothing reads the style mask back; a silent rejection would look "
+        "exactly like success"
+    )
+
+
+def test_dismissal_has_all_three_routes():
+    """Completion, Esc, and focus loss after a delay."""
+    source = APP_JS.read_text()
+    assert "turn_finished" in source
+    assert "scheduleDismiss" in source
+    assert 'addEventListener("blur"' in source
+    assert "Escape" in code_only(MAIN_RS.read_text()), (
+        "Esc must be a global shortcut: a non-activating panel never receives "
+        "ordinary key events"
+    )
+
+
+def test_an_approval_is_never_auto_dismissed():
+    """The question must not vanish while it is being read."""
+    source = APP_JS.read_text()
+    match = re.search(r"function scheduleDismiss\(.*?\)\s*\{(.*?)\n\}", source, re.S)
+    assert match, "scheduleDismiss not found"
+    assert "if (pendingApproval) return;" in match.group(1)
+
+
+# -- both triggers converge ----------------------------------------------
+
+
+def test_the_hotkey_only_publishes_a_wake_request():
+    """The second ingress must be thin. If the hotkey path built its own turn,
+    there would be two code paths and one of them would drift."""
+    source = code_only(MAIN_RS.read_text())
+    assert '"wake_requested"' in source
+    assert "begin_turn" not in source, (
+        "the overlay is starting turns itself; the voice process owns that"
+    )
+    assert "authorize" not in source, "the overlay is authorizing its own actions"

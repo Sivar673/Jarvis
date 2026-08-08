@@ -363,3 +363,59 @@ def test_the_listener_times_out_rather_than_blocking_forever():
     started = time.monotonic()
     assert listener.next_answer(timeout=0.1) is None
     assert time.monotonic() - started < 1.0
+
+
+# -- two ingresses, one code path ----------------------------------------
+
+
+def test_the_hotkey_and_the_wake_word_take_the_same_path(action_broker, workspace):
+    """Not "roughly the same" — literally the same method.
+
+    A separate hotkey path would be one that could drift: skip the preroll,
+    begin a turn the endpointer is not watching, or forget to reset state. The
+    only thing that survives the difference is a string nobody consults.
+    """
+    pipeline, _, _, _ = build_pipeline(action_broker, workspace, events=[])
+
+    # Ingress A: the wake detector fires.
+    pipeline._wake = ScriptedWake(fire_at=[3])
+    for frame in frames(5):
+        pipeline.push(frame)
+    wake_state = (pipeline._listening, pipeline.phase, pipeline._result.trigger)
+    wake_turn = pipeline._result.turn_id
+
+    # Reset, then ingress B: the hotkey.
+    pipeline._listening = False
+    pipeline.phase = State.IDLE
+    assert pipeline.trigger("hotkey") is True
+    hotkey_state = (pipeline._listening, pipeline.phase, pipeline._result.trigger)
+
+    assert wake_state[:2] == hotkey_state[:2], "the two ingresses left different state"
+    assert wake_state[2] == "wake_word"
+    assert hotkey_state[2] == "hotkey"
+    assert pipeline._result.turn_id != wake_turn, "the hotkey reused the old turn"
+
+
+def test_a_hotkey_during_a_turn_is_ignored(action_broker, workspace):
+    """A stray press mid-sentence must not restart the turn."""
+    pipeline, _, _, _ = build_pipeline(action_broker, workspace, events=[])
+    assert pipeline.trigger("hotkey") is True
+    first = pipeline._result.turn_id
+
+    assert pipeline.trigger("hotkey") is False
+    assert pipeline._result.turn_id == first
+
+
+def test_a_hotkey_turn_still_gets_the_preroll(action_broker, workspace):
+    """The hotkey fires *after* you have started talking, same as a wake word.
+
+    If the hotkey path anchored to "now" instead of rewinding, the first words
+    would be cut — the exact failure the ring buffer exists to prevent.
+    """
+    pipeline, _, _, _ = build_pipeline(action_broker, workspace, events=[])
+    for frame in frames(200):
+        pipeline.ring.append(frame)
+
+    pipeline.trigger("hotkey")
+    captured = pipeline._utterance_frames()
+    assert len(captured) > 1, "the hotkey turn started with no preroll"

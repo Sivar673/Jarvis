@@ -63,6 +63,8 @@ from jarvis.config import PolicyConfig
 from jarvis.errors import ApprovalRequired, Denied, KillSwitchEngaged
 from jarvis.killswitch import KillSwitch
 from jarvis.provenance import Channel, TurnContext
+from jarvis.service import events as ev
+from jarvis.service.events import CostTracker, EventBus, Pricing, Usage
 from jarvis.service.handles import HandleTable, RedemptionError
 from jarvis.service.protocol import (
     PROTOCOL_VERSION,
@@ -147,6 +149,7 @@ class BrokerService:
         *,
         socket_path: Path | None = None,
         standing: StandingGrants | None = None,
+        pricing: Pricing | None = None,
     ):
         self.config = config
         self.audit = AuditLog(config.audit_path)          # the only writer
@@ -156,6 +159,8 @@ class BrokerService:
                              killswitch=self.killswitch, standing=self.standing)
         self.turns = TurnRegistry()                        # the only taint store
         self.handles = HandleTable(ttl=GRANT_TTL_SECONDS)
+        self.bus = EventBus()
+        self.cost = CostTracker(pricing)
         self._pending: dict[tuple[str, str], Any] = {}
         """Prompts this service actually issued, keyed by (turn, digest).
 
@@ -171,6 +176,7 @@ class BrokerService:
         self._stop = threading.Event()
         self._next_connection = 0
         self._connections: dict[int, socket.socket] = {}
+        self._streams: dict[int, tuple[Any, threading.Lock]] = {}
 
     # -- lifecycle -------------------------------------------------------
 
@@ -332,8 +338,26 @@ class BrokerService:
 
     # -- connection ------------------------------------------------------
 
+    def _send_event(self, connection_id: int, event: "ev.Event") -> None:
+        """Push one event frame to a subscriber.
+
+        Takes the connection's write lock because the serve thread may be
+        writing a reply at the same moment. Interleaved writes would produce a
+        frame that is neither, and the client would desynchronise for the rest
+        of the connection.
+        """
+        entry = self._streams.get(connection_id)
+        if entry is None:
+            raise ConnectionError("connection has no stream")
+        stream, lock = entry
+        with lock:
+            stream.write(encode(event.to_wire()))
+            stream.flush()
+
     def _serve(self, connection: socket.socket, connection_id: int) -> None:
         stream = connection.makefile("rwb")
+        write_lock = threading.Lock()
+        self._streams[connection_id] = (stream, write_lock)
         try:
             for line in stream:
                 if not line.strip():
@@ -346,11 +370,14 @@ class BrokerService:
                 except Exception as exc:  # noqa: BLE001 - one bad call, not a dead service
                     reply = {"error": redact(f"{type(exc).__name__}: {exc}"),
                              "kind": "internal"}
-                stream.write(encode(reply))
-                stream.flush()
+                with write_lock:
+                    stream.write(encode(reply))
+                    stream.flush()
         except (BrokenPipeError, ConnectionResetError, OSError, ValueError):
             pass
         finally:
+            self.bus.unsubscribe(connection_id)
+            self._streams.pop(connection_id, None)
             self._connections.pop(connection_id, None)
             dropped = self.handles.drop_connection(connection_id)
             if dropped:
@@ -380,10 +407,18 @@ class BrokerService:
 
     def _rpc_begin_turn(self, params: dict[str, Any], _connection: int) -> dict[str, Any]:
         turn = self.turns.begin(user_present=bool(params.get("user_present", True)))
+        self.bus.publish(ev.turn_started(
+            turn.turn_id, user_present=turn.user_present,
+            trigger=str(params.get("trigger", "unknown")),
+        ))
         return {"turn_id": turn.turn_id}
 
     def _rpc_end_turn(self, params: dict[str, Any], _connection: int) -> dict[str, Any]:
-        self.turns.end(params["turn_id"])
+        turn_id = params["turn_id"]
+        self.bus.publish(ev.turn_finished(turn_id,
+                                          reason=str(params.get("reason", "complete"))))
+        self.turns.end(turn_id)
+        self.cost.forget(turn_id)
         return {"ok": True}
 
     def _rpc_ingest(self, params: dict[str, Any], _connection: int) -> dict[str, Any]:
@@ -418,8 +453,12 @@ class BrokerService:
                            denied_reason=str(exc), denied_rule="killswitch").to_wire()
         except ApprovalRequired as exc:
             self._pending[(turn.turn_id, exc.prompt.args_digest)] = exc.prompt
-            return Verdict(granted=False,
-                           prompt=PromptWire.from_prompt(exc.prompt)).to_wire()
+            wire = PromptWire.from_prompt(exc.prompt)
+            # Emitted here, from the broker's own prompt. This is the only
+            # place an approval_pending event is created; `_rpc_publish`
+            # refuses the kind outright.
+            self.bus.publish(ev.approval_pending(turn.turn_id, wire))
+            return Verdict(granted=False, prompt=wire).to_wire()
         except Denied as exc:
             return Verdict(granted=False, denied_reason=str(exc),
                            denied_rule=exc.rule or "").to_wire()
@@ -481,9 +520,12 @@ class BrokerService:
                 "no prompt with that digest was issued for this turn; "
                 "approvals are bound to a prompt the broker produced"
             )
+        channel = params.get("channel", "unknown")
         self.broker.approve(prompt, turn)
         self._pending.pop((turn.turn_id, digest), None)
-        return {"ok": True, "channel": params.get("channel", "unknown")}
+        self.bus.publish(ev.approval_resolved(turn.turn_id, digest,
+                                              outcome="approved", channel=channel))
+        return {"ok": True, "channel": channel}
 
     def _rpc_add_standing_grant(self, params: dict[str, Any],
                                 _connection: int) -> dict[str, Any]:
@@ -494,6 +536,63 @@ class BrokerService:
             authority=authority,
         )
         return {"describe": grant.describe()}
+
+    def _rpc_subscribe(self, params: dict[str, Any], connection_id: int) -> dict[str, Any]:
+        """Turn this connection into an event stream.
+
+        Subscribing is not authorization for anything. A subscriber sees what
+        the assistant is doing; it cannot cause anything to happen except
+        through the same `authorize`/`approve` calls every other client uses.
+        """
+        connection = self._connections.get(connection_id)
+        if connection is None:
+            raise ProtocolError("cannot subscribe: connection is not registered")
+
+        def sink(event: ev.Event) -> None:
+            self._send_event(connection_id, event)
+
+        self.bus.subscribe(connection_id, sink)
+        return {"subscribed": True, "session": self.standing.session_id}
+
+    def _rpc_publish(self, params: dict[str, Any], _connection: int) -> dict[str, Any]:
+        """Let a client announce something the broker cannot observe.
+
+        The voice process knows what the transcript says and what the model is
+        doing; the broker does not. So those events come from the client — and
+        because they do, they are **display-only**. Nothing here reaches a
+        policy decision, and the one event class that must not be
+        client-authored, `approval_pending`, is refused: only the broker emits
+        that, from a prompt it produced. See events.py.
+        """
+        kind = ev.EventKind(params["kind"])
+        if kind in (ev.EventKind.APPROVAL_PENDING, ev.EventKind.APPROVAL_RESOLVED,
+                    ev.EventKind.HALTED):
+            raise ProtocolError(
+                f"{kind.value} is broker-originated; a client cannot publish it"
+            )
+        turn_id = params.get("turn_id", "")
+        if kind is not ev.EventKind.WAKE_REQUESTED:
+            # A wake request precedes any turn — that is the point of it.
+            # Everything else must name a turn that exists, so a client cannot
+            # decorate the overlay with events about turns nobody started.
+            self.turns.get(turn_id)
+        delivered = self.bus.publish(
+            ev.Event(kind, turn_id, payload=dict(params.get("payload") or {}))
+        )
+        return {"delivered": delivered}
+
+    def _rpc_report_usage(self, params: dict[str, Any], _connection: int) -> dict[str, Any]:
+        turn_id = params["turn_id"]
+        self.turns.get(turn_id)
+        usage = Usage(
+            input_tokens=int(params.get("input_tokens", 0)),
+            output_tokens=int(params.get("output_tokens", 0)),
+            cached_input_tokens=int(params.get("cached_input_tokens", 0)),
+        )
+        total, dollars = self.cost.add(turn_id, usage)
+        self.bus.publish(ev.cost_event(turn_id, total, dollars,
+                                       self.cost.session_total()))
+        return {"turn_dollars": dollars, "session_dollars": self.cost.session_total()}
 
     def _rpc_status(self, params: dict[str, Any], _connection: int) -> dict[str, Any]:
         return {
@@ -506,5 +605,7 @@ class BrokerService:
             "handles_redeemed": self.handles.redeemed,
             "handles_refused": self.handles.refused,
             "killswitch": self.killswitch.state().describe(),
+            "subscribers": len(self.bus),
+            "session_dollars": self.cost.session_total(),
         }
 

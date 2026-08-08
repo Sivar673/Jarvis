@@ -175,6 +175,10 @@ class ApprovalListener:
 @dataclass
 class TurnResult:
     turn_id: str
+    trigger: str = "wake_word"
+    """How this turn started. Recorded, never consulted — a hotkey turn and a
+    wake-word turn are the same turn."""
+
     transcript: Transcript | None = None
     spoken: str = ""
     interrupted: bool = False
@@ -294,7 +298,25 @@ class VoicePipeline:
         self._endpointer.push(frame)
         self._maybe_partial(frame)
 
-    def _begin_turn(self, position: int) -> None:
+    def trigger(self, source: str = "hotkey") -> bool:
+        """Start listening without a wake word. The second ingress.
+
+        A global hotkey in the overlay and the wake-word detector converge
+        here. Not "roughly the same" — literally the same method, so there is
+        no second path that could drift, skip the preroll, or begin a turn the
+        endpointer is not watching. The only difference that survives is the
+        `source` string, which is recorded and never consulted.
+
+        Returns False if a turn is already running, so a stray hotkey during a
+        turn is ignored rather than restarting it mid-sentence.
+        """
+        with self._lock:
+            if self._listening or self.phase is not State.IDLE:
+                return False
+        self._begin_turn(self.ring.position, source=source)
+        return True
+
+    def _begin_turn(self, position: int, *, source: str = "wake_word") -> None:
         with self._lock:
             self._listening = True
             self.phase = State.LISTENING
@@ -302,7 +324,8 @@ class VoicePipeline:
             turn_id = uuid.uuid4().hex[:8]
             self._timer = TurnTimer(turn_id)
             self._timer.mark("wake")
-            self._result = TurnResult(turn_id=turn_id, timer=self._timer)
+            self._result = TurnResult(turn_id=turn_id, timer=self._timer,
+                                      trigger=source)
             self._partials.reset()
             self._endpointer.reset()
             self._buffered_audio = []

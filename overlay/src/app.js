@@ -1,0 +1,237 @@
+// The overlay's renderer. It holds no state and makes no decisions.
+//
+// Everything on screen came from a broker event. There is no local model of
+// what is allowed, no cached approval, no tier logic. If any of that starts
+// accumulating here, the overlay has become a place where the meaning of an
+// approval can differ from the broker's — and the broker is the only thing
+// that actually enforces anything.
+//
+// ## The one rule this file must never break
+//
+// **Nothing from an event is ever inserted as markup.** Every value goes in
+// through `textContent` or `setAttribute`, never `innerHTML`. Tool arguments
+// are model-influenced by nature — `mail.send(to=…)` has to display whatever
+// the model asked for, because that *is* the action being approved — so the
+// only thing standing between an argument value and a forged dialog is that
+// values cannot escape their slot.
+//
+// A test greps this file for `innerHTML` and fails if it appears. That is a
+// blunt check and it is the right one: this is a rule about a whole file, and
+// a reviewer will not notice the one line that breaks it.
+
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+
+const els = {
+  root: document.getElementById("overlay"),
+  status: document.getElementById("status"),
+  transcript: document.getElementById("transcript"),
+  activity: document.getElementById("activity"),
+  approval: document.getElementById("approval"),
+  cost: document.getElementById("cost"),
+};
+
+let currentTurn = null;
+let dismissTimer = null;
+let pendingApproval = null;
+
+// -- rendering helpers ---------------------------------------------------
+
+/** Build an element with text content. Never parses markup. */
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function clear(node) {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+/** Render tool arguments as a definition list of plain text. */
+function renderArgs(container, args) {
+  clear(container);
+  for (const [key, value] of Object.entries(args || {})) {
+    const row = el("div", "arg");
+    row.appendChild(el("span", "arg-key", key));
+    // The value is model-influenced. textContent is what keeps it a value.
+    row.appendChild(el("span", "arg-value", value));
+    container.appendChild(row);
+  }
+}
+
+// -- event handling ------------------------------------------------------
+
+const handlers = {
+  wake_requested() {
+    show();
+    els.status.textContent = "listening";
+  },
+
+  turn_started(event) {
+    currentTurn = event.turn_id;
+    pendingApproval = null;
+    clear(els.activity);
+    clear(els.approval);
+    els.transcript.textContent = "";
+    els.cost.textContent = "";
+    els.status.textContent =
+      event.trigger === "hotkey" ? "listening (hotkey)" : "listening";
+    show();
+  },
+
+  transcript(event) {
+    els.transcript.textContent = event.text || "";
+    els.transcript.classList.toggle("partial", !event.final);
+  },
+
+  tool_call(event) {
+    const row = el("div", "tool running");
+    row.appendChild(el("span", "tool-name", event.tool));
+    row.appendChild(el("span", "tool-tier", event.tier));
+    const args = el("div", "tool-args");
+    renderArgs(args, event.args);
+    row.appendChild(args);
+    row.dataset.tool = event.tool;
+    els.activity.appendChild(row);
+  },
+
+  tool_result(event) {
+    const rows = els.activity.querySelectorAll(".tool.running");
+    const row = rows[rows.length - 1];
+    if (!row) return;
+    row.classList.remove("running");
+    row.classList.add(event.ok ? "ok" : "failed");
+    row.appendChild(el("div", "tool-summary", event.summary));
+  },
+
+  // The only handler that draws an approval. Its input is a broker-built
+  // prompt; there is no other event kind that can reach this code, because
+  // the broker refuses to publish `approval_pending` on a client's behalf.
+  approval_pending(event) {
+    const prompt = event.prompt;
+    pendingApproval = {
+      turn_id: event.turn_id,
+      args_digest: prompt.args_digest,
+    };
+
+    clear(els.approval);
+    const card = el("div", "approval-card");
+    card.appendChild(el("div", "approval-title", "Approve this action?"));
+    card.appendChild(el("div", "approval-tool", prompt.tool));
+
+    const args = el("div", "approval-args");
+    renderArgs(args, prompt.args);
+    card.appendChild(args);
+
+    card.appendChild(el("div", "approval-reason", prompt.reason));
+
+    if (prompt.taint && prompt.taint.length) {
+      const warn = el("div", "approval-taint");
+      warn.appendChild(
+        el("div", "taint-head",
+           "This turn processed content the assistant did not author."),
+      );
+      for (const source of prompt.taint) {
+        warn.appendChild(
+          el("div", "taint-source", `${source.channel}: ${source.locator}`),
+        );
+      }
+      card.appendChild(warn);
+    }
+
+    const buttons = el("div", "approval-buttons");
+    const yes = el("button", "approve", "Approve");
+    yes.addEventListener("click", () => {
+      if (!pendingApproval) return;
+      invoke("approve", { args: pendingApproval });
+      pendingApproval = null;
+      clear(els.approval);
+      els.status.textContent = "approved";
+    });
+    const no = el("button", "reject", "Cancel");
+    no.addEventListener("click", () => {
+      pendingApproval = null;
+      clear(els.approval);
+      els.status.textContent = "cancelled";
+    });
+    buttons.appendChild(yes);
+    buttons.appendChild(no);
+    card.appendChild(buttons);
+
+    els.approval.appendChild(card);
+    cancelDismiss();
+    show();
+  },
+
+  approval_resolved(event) {
+    pendingApproval = null;
+    clear(els.approval);
+    els.status.textContent = `${event.outcome} by ${event.channel}`;
+  },
+
+  cost(event) {
+    const turn = Number(event.turn_dollars || 0);
+    const session = Number(event.session_dollars || 0);
+    // Blank rather than "$0.00" when no pricing is configured: a cost display
+    // that invents a number is worse than one that shows nothing.
+    els.cost.textContent =
+      turn === 0 && session === 0
+        ? ""
+        : `$${turn.toFixed(4)} this turn · $${session.toFixed(4)} session`;
+  },
+
+  turn_finished() {
+    els.status.textContent = "done";
+    scheduleDismiss(2500);
+  },
+
+  halted(event) {
+    els.status.textContent = "halted";
+    clear(els.approval);
+    clear(els.activity);
+    els.transcript.textContent = event.reason || "All tool access revoked.";
+    cancelDismiss();
+  },
+};
+
+listen("broker-event", ({ payload }) => {
+  const event = Array.isArray(payload) ? payload[0] : payload;
+  const handler = handlers[event.event];
+  if (handler) handler(event);
+});
+
+listen("broker-disconnected", () => {
+  els.status.textContent = "broker disconnected";
+  cancelDismiss();
+});
+
+// -- visibility ----------------------------------------------------------
+
+function show() {
+  els.root.classList.remove("hidden");
+  cancelDismiss();
+}
+
+function scheduleDismiss(delay) {
+  cancelDismiss();
+  // Never auto-dismiss over a pending approval: the question would vanish
+  // while the user was reading it, and the action would stay unapproved with
+  // no explanation on screen.
+  if (pendingApproval) return;
+  dismissTimer = setTimeout(() => invoke("dismiss"), delay);
+}
+
+function cancelDismiss() {
+  if (dismissTimer) {
+    clearTimeout(dismissTimer);
+    dismissTimer = null;
+  }
+}
+
+// Focus loss dismisses after a delay rather than immediately, so clicking
+// through to another window while reading does not make the overlay vanish
+// mid-sentence.
+window.addEventListener("blur", () => scheduleDismiss(4000));
+window.addEventListener("focus", cancelDismiss);

@@ -29,6 +29,8 @@ local object is a carrier for an answer already given, not the answer.
 
 from __future__ import annotations
 
+import contextlib
+import queue
 import socket
 import threading
 from pathlib import Path
@@ -40,6 +42,10 @@ from jarvis.paths import ResolvedPath
 from jarvis.provenance import Channel
 from jarvis.service.protocol import ProtocolError, Verdict, decode, encode
 from jarvis.tiers import Origin, Tier
+
+_CLOSED = object()
+"""Sentinel the reader pushes so a waiting call fails fast rather
+than sitting on its timeout after the socket dies."""
 
 
 class BrokerClient:
@@ -56,27 +62,107 @@ class BrokerClient:
         self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._socket.settimeout(timeout)
         self._socket.connect(self.address)
+        self._socket.settimeout(None)   # the reader blocks; see _read_loop
         self._stream = self._socket.makefile("rwb")
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._write_lock = threading.Lock()
+        self._timeout = timeout
+        self._replies: queue.Queue = queue.Queue()
+        self.events: queue.Queue = queue.Queue()
+        self._reader = threading.Thread(target=self._read_loop,
+                                        name="broker-reader", daemon=True)
+        self._reader.start()
         self.session_id = self._call("hello", {})["session"]
 
     # -- transport -------------------------------------------------------
 
     def _call(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        """Send a request and wait for its reply.
+
+        Replies and events share one connection, so a dedicated reader thread
+        owns the read side and sorts frames into two queues. The obvious
+        alternative — read inline and divert anything event-shaped — does not
+        work: it needs a socket timeout, and a timeout on a socket with a
+        buffered `makefile` poisons the reader permanently
+        ("cannot read from timed out object"). One blocking reader, no
+        timeouts, no poisoning.
+        """
         with self._lock:
-            self._stream.write(encode({"method": method, "params": params}))
-            self._stream.flush()
-            line = self._stream.readline()
-        if not line:
+            with self._write_lock:
+                self._stream.write(encode({"method": method, "params": params}))
+                self._stream.flush()
+            try:
+                frame = self._replies.get(timeout=self._timeout)
+            except queue.Empty:
+                raise ConnectionError(
+                    f"broker did not answer {method!r} within {self._timeout}s"
+                ) from None
+        if frame is _CLOSED:
             raise ConnectionError("broker service closed the connection")
-        reply = decode(line)
-        if "error" in reply:
-            raise ProtocolError(reply["error"])
-        return reply
+        if "error" in frame:
+            raise ProtocolError(frame["error"])
+        return frame
+
+    def _read_loop(self) -> None:
+        """Own the read side. Blocking, no timeouts, until the socket closes."""
+        try:
+            for line in self._stream:
+                if not line.strip():
+                    continue
+                try:
+                    frame = decode(line)
+                except ProtocolError:
+                    continue
+                if "event" in frame:
+                    self.events.put(frame)
+                else:
+                    self._replies.put(frame)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._replies.put(_CLOSED)
+
+    def subscribe(self) -> None:
+        """Receive events on this connection. Not authorization for anything.
+
+        A subscriber sees what the assistant is doing; it cannot cause
+        anything to happen except through the same `authorize`/`approve` calls
+        every other client makes.
+        """
+        self._call("subscribe", {})
+
+    def next_event(self, timeout: float = 1.0) -> dict[str, Any] | None:
+        try:
+            return self.events.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def publish(self, turn_id: str, kind: str, **payload: Any) -> int:
+        """Announce something the broker cannot observe. Display-only.
+
+        Refused for `approval_pending`, `approval_resolved` and `halted`:
+        those are broker-originated, and a client that could forge one could
+        draw an approval dialog for an action nobody proposed.
+        """
+        return self._call("publish", {"turn_id": turn_id, "kind": kind,
+                                      "payload": payload})["delivered"]
+
+    def report_usage(self, turn_id: str, *, input_tokens: int = 0,
+                     output_tokens: int = 0,
+                     cached_input_tokens: int = 0) -> dict[str, Any]:
+        return self._call("report_usage", {
+            "turn_id": turn_id, "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cached_input_tokens": cached_input_tokens,
+        })
 
     def close(self) -> None:
-        with self._lock:
+        with contextlib.suppress(OSError):
+            self._socket.shutdown(socket.SHUT_RDWR)   # unblocks the reader
+        self._reader.join(timeout=1.0)
+        with contextlib.suppress(OSError, ValueError):
             self._stream.close()
+        with contextlib.suppress(OSError):
             self._socket.close()
 
     def __enter__(self) -> "BrokerClient":

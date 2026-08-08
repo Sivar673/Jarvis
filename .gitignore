@@ -7,3 +7,6 @@ __pycache__/
 audit.jsonl
 queue.jsonl
 HALTED
+
+# Tauri build output
+overlay/src-tauri/target/

@@ -579,6 +579,79 @@ refused anyway. Both fixed; the accept loop now contains and audits
 per-connection failures, because a listener that dies silently is worse than
 one that refuses loudly.
 
+## The overlay
+
+```bash
+cargo build --release --manifest-path overlay/src-tauri/Cargo.toml
+JARVIS_BROKER_SOCKET=~/Jarvis/broker.sock \
+  overlay/src-tauri/target/release/jarvis-overlay
+```
+
+A Tauri app: Rust holds the socket and the window, JavaScript renders. It has
+no state and makes no decisions — [a test suite](tests/test_overlay_contract.py)
+enforces that statically, because "keep the client thin" is a rule about a
+whole file that no reviewer will police three months from now.
+
+**No WebSocket.** The spec asked for one; there wasn't one, and adding one
+would mean a listening TCP port reachable by any local process — discarding
+the `0600` socket mode and peer-uid check Step 1 added. Rust speaks the unix
+socket; the webview gets data over Tauri's IPC and never talks to the broker
+directly.
+
+### What the renderer may not do
+
+| Rule | Enforced by |
+|---|---|
+| No markup injection — `innerHTML`, `insertAdjacentHTML`, `eval` | source check + CSP without `unsafe-inline` |
+| No policy — no tier branching, no local "this is safe" | source check for policy-shaped identifiers |
+| Never holds a handle, never redeems | source check on both files |
+| Approves by naming a prompt, never by describing one | source check that only `turn_id` and `args_digest` cross |
+
+Tool arguments are model-influenced by nature — `mail.send(to=…)` must display
+whatever the model asked for, because that *is* the action being approved. The
+only thing between an argument value and a forged dialog is that values go in
+through `textContent` and cannot escape their slot. Long or newline-stuffed
+values are also clamped in CSS, because a dialog whose Approve button has been
+pushed off screen is its own kind of attack.
+
+### Two ingresses, one code path
+
+The global hotkey publishes `wake_requested`; [`VoiceBridge`](src/jarvis/voice/bridge.py)
+turns that into `pipeline.trigger()` — **the same method a wake-word detection
+calls**, not a parallel one that could drift, skip the preroll, or start a turn
+the endpointer is not watching. The only difference that survives is a string
+nobody consults. Routed through the broker because the overlay and the voice
+loop already share exactly one thing, and inventing a second IPC channel means
+inventing a second set of security properties.
+
+### The bug that only running it could find
+
+The window took keyboard focus. `NSWindowStyleMaskNonactivatingPanel` is
+honoured only on an `NSPanel`; Tauri creates an `NSWindow`, and setting the bit
+on one is **not an error** — AppKit logs
+
+```
+NSWindow does not support nonactivating panel styleMask 0x80
+```
+
+drops the bit, and carries on. Every source-grep assertion passed, because the
+code *tried*. The overlay would have eaten the keystroke you were mid-way
+through and moved your caret out of your editor — the exact failure the
+requirement existed to prevent.
+
+Fixed by swapping the window's class to `NSPanel` before setting the mask, and
+then **reading the mask back**, because "I set a flag" and "the flag is set"
+are different claims. Verified by running the binary against a live broker:
+`non-activating panel confirmed`.
+
+### Cost
+
+Tracked on the broker, not in the overlay — two clients would each show their
+own partial total and neither would be right. Pricing defaults to **zero**, and
+the overlay renders blank rather than `$0.00` when nothing is configured: a
+cost display that invents a number is worse than one that shows nothing,
+because the user would trust it.
+
 ## What breaks first in Phase 3 — the predictions, and what happened
 
 > **Resolved in Phase 3 Step 1.** Predictions 1–3 were correct and are
