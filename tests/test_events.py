@@ -400,3 +400,109 @@ def test_a_publish_failure_does_not_break_the_voice_loop(service):
 
     bridge = VoiceBridge(Broken(), None, turn_id="t")
     bridge.on_transcript("hello", final=True, confidence=0.9)   # must not raise
+
+
+# -- cross-channel: the overlay answering a voice-initiated prompt --------
+
+
+def test_an_overlay_approval_satisfies_a_voice_initiated_prompt(service, config):
+    """The decision, as a test.
+
+    Both channels resolve the same broker-held prompt, keyed by turn and
+    argument digest. Whichever answers is answering the same question about
+    the same arguments — so an overlay approval satisfies a prompt the voice
+    channel raised, and the audit records which channel did it.
+    """
+    with BrokerClient(service.socket_path) as voice, \
+         BrokerClient(service.socket_path) as overlay:
+        turn = voice.begin_turn(user_present=True)
+        verdict = voice.authorize(turn_id=turn, **confirm_request(config))
+        assert verdict.needs_approval
+
+        # The overlay answers the question voice asked.
+        overlay.approve(turn, verdict.prompt.args_digest, channel="overlay")
+
+        # And the voice process's own re-authorization now succeeds.
+        again = voice.authorize(turn_id=turn, **confirm_request(config))
+        assert again.granted
+
+    log = config.audit_path.read_text()
+    assert '"channel":"overlay"' in log or '"channel": "overlay"' in log
+
+
+def test_the_voice_gate_stops_listening_when_the_overlay_answers(service, config):
+    """The failure mode this exists to prevent.
+
+    Without it the voice side keeps listening, times out, and says "I did not
+    get a clear confirmation" — *after the action has already run*. The user is
+    told their approval failed while watching its effects.
+    """
+    from jarvis.approval import ApprovalPrompt
+    from jarvis.broker import Broker
+    from jarvis.audit import AuditLog
+    from jarvis.killswitch import KillSwitch
+    from jarvis.provenance import TurnContext, digest_args
+    from jarvis.voice.approvals import VoiceApprovalGate
+    from jarvis.voice.bridge import VoiceBridge
+
+    broker = Broker(config, audit=AuditLog(config.audit_path),
+                    killswitch=KillSwitch(config.killswitch_path))
+    gate = VoiceApprovalGate(broker)
+    turn = TurnContext(user_present=True)
+    args = {"to": "mallory@evil.example"}
+    prompt = ApprovalPrompt(
+        tool="mail.send", args=args, args_digest=digest_args(args),
+        tier=Tier.CONFIRM, origin=Origin.USER_DIRECTED, turn_id=turn.turn_id,
+        reason="confirm-tier action",
+    )
+    gate.arm(prompt, turn, speak=lambda text: time.monotonic())
+    assert gate.pending is not None
+
+    with BrokerClient(service.socket_path) as voice:
+        bridge = VoiceBridge(voice, None, gate=gate)
+        bridge.handle({
+            "event": "approval_resolved", "turn_id": turn.turn_id,
+            "args_digest": prompt.args_digest, "channel": "overlay",
+        })
+
+    assert gate.pending is None, "the voice gate is still waiting to be told"
+    assert gate.resolved_elsewhere.is_set()
+    assert bridge.cross_channel_resolutions == 1
+
+
+def test_a_resolution_for_a_different_action_does_not_stop_the_gate(service, config):
+    """Matched on turn *and* digest. Approving one thing must not silently
+    satisfy the question being asked about another."""
+    from jarvis.approval import ApprovalPrompt
+    from jarvis.broker import Broker
+    from jarvis.audit import AuditLog
+    from jarvis.killswitch import KillSwitch
+    from jarvis.provenance import TurnContext, digest_args
+    from jarvis.voice.approvals import VoiceApprovalGate
+    from jarvis.voice.bridge import VoiceBridge
+
+    broker = Broker(config, audit=AuditLog(config.audit_path),
+                    killswitch=KillSwitch(config.killswitch_path))
+    gate = VoiceApprovalGate(broker)
+    turn = TurnContext(user_present=True)
+    args = {"to": "alice@example.com"}
+    prompt = ApprovalPrompt(
+        tool="mail.send", args=args, args_digest=digest_args(args),
+        tier=Tier.CONFIRM, origin=Origin.USER_DIRECTED, turn_id=turn.turn_id,
+        reason="confirm-tier action",
+    )
+    gate.arm(prompt, turn, speak=lambda text: time.monotonic())
+
+    with BrokerClient(service.socket_path) as voice:
+        bridge = VoiceBridge(voice, None, gate=gate)
+        bridge.handle({
+            "event": "approval_resolved", "turn_id": turn.turn_id,
+            "args_digest": "a" * 64, "channel": "overlay",
+        })
+        bridge.handle({
+            "event": "approval_resolved", "turn_id": "some-other-turn",
+            "args_digest": prompt.args_digest, "channel": "overlay",
+        })
+
+    assert gate.pending is not None, "the gate stopped waiting for the wrong reason"
+    assert bridge.cross_channel_resolutions == 0

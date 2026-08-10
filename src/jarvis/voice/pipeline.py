@@ -587,7 +587,17 @@ class VoicePipeline:
         self._approvals.reset()
         self.phase = State.AWAITING_APPROVAL
         try:
-            return self._approvals.next_answer(timeout=self._approval_timeout)
+            # Poll in slices rather than one long wait, so that an approval
+            # arriving on the *overlay* stops the microphone promptly instead
+            # of leaving the user listening to silence for the full timeout.
+            deadline = time.monotonic() + self._approval_timeout
+            while time.monotonic() < deadline:
+                if self.gate is not None and self.gate.resolved_elsewhere.is_set():
+                    return None
+                answer = self._approvals.next_answer(timeout=0.2)
+                if answer is not None:
+                    return answer
+            return None
         finally:
             self.phase = previous
 

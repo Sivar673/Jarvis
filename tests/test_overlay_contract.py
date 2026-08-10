@@ -236,3 +236,71 @@ def test_the_hotkey_only_publishes_a_wake_request():
         "the overlay is starting turns itself; the voice process owns that"
     )
     assert "authorize" not in source, "the overlay is authorizing its own actions"
+
+
+# -- the overlay as an approval channel ----------------------------------
+
+
+def test_the_approve_button_is_inert_briefly_after_it_appears():
+    """A click is as cheap as saying "yes".
+
+    The overlay appears over whatever you were working in, and it can appear
+    *under your cursor* mid-click — so an approval could be granted by a click
+    aimed at something else. Voice answers this with a token you cannot say by
+    accident; the pointer equivalent is time.
+    """
+    source = code_only(APP_JS.read_text())
+    assert "ARM_DELAY_MS" in source
+    assert "Date.now() < approveArmedAt" in source, (
+        "the arm delay is decorative — nothing checks it on click"
+    )
+
+
+def test_the_arm_delay_cannot_be_used_to_block_an_approval():
+    """A rejected early click must not restart the timer, or a stuck mouse
+    button becomes a denial of service on every approval."""
+    source = code_only(APP_JS.read_text())
+    match = re.search(r'yes\.addEventListener\("click".*?\n    \}\);', source, re.S)
+    assert match, "approve click handler not found"
+    assert "approveArmedAt =" not in match.group(0), (
+        "the click handler reschedules the arm delay"
+    )
+
+
+def test_the_approval_card_shows_the_concrete_arguments():
+    """Same requirement as the voice gate speaking them. A dialog that says
+    "send an email?" without the recipient is a rubber stamp."""
+    source = code_only(APP_JS.read_text())
+    match = re.search(r"approval_pending\(event\)\s*\{(.*?)\n  \},", source, re.S)
+    assert match, "approval_pending handler not found"
+    body = match.group(1)
+    assert "renderArgs" in body, "the dialog does not render the arguments"
+    assert "prompt.tool" in body
+    assert "prompt.taint" in body, "the taint warning is not shown"
+
+
+def test_the_dialog_renders_only_broker_supplied_fields():
+    """Every field drawn must come off `event.prompt`.
+
+    If the handler read anything else — a sibling key, a cached string, a
+    value the model supplied through another event — the dialog could say one
+    thing while the action does another.
+    """
+    source = code_only(APP_JS.read_text())
+    match = re.search(r"approval_pending\(event\)\s*\{(.*?)\n  \},", source, re.S)
+    body = match.group(1)
+
+    read = set(re.findall(r"\bprompt\.(\w+)", body)) | set(
+        re.findall(r"\bevent\.(\w+)", body)
+    )
+    allowed = {"tool", "args", "args_digest", "reason", "taint", "tier",
+               "origin", "turn_id", "prompt"}
+    assert read <= allowed, f"the dialog reads fields outside the prompt: {read - allowed}"
+
+
+def test_an_overlay_approval_resolution_clears_the_card():
+    """The other channel answering must take the question off the screen."""
+    source = code_only(APP_JS.read_text())
+    match = re.search(r"approval_resolved\(event\)\s*\{(.*?)\n  \},", source, re.S)
+    assert match, "approval_resolved handler not found"
+    assert "pendingApproval = null" in match.group(1)

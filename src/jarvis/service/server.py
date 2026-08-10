@@ -521,7 +521,7 @@ class BrokerService:
                 "approvals are bound to a prompt the broker produced"
             )
         channel = params.get("channel", "unknown")
-        self.broker.approve(prompt, turn)
+        self.broker.approve(prompt, turn, channel=channel)
         self._pending.pop((turn.turn_id, digest), None)
         self.bus.publish(ev.approval_resolved(turn.turn_id, digest,
                                               outcome="approved", channel=channel))

@@ -100,6 +100,7 @@ from __future__ import annotations
 import enum
 import re
 import secrets
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Callable
@@ -245,6 +246,15 @@ class VoiceApprovalGate:
         self._max_attempts = max_attempts
         self._clock = clock
         self._pending: Pending | None = None
+        self.resolved_elsewhere = threading.Event()
+        """Set when another channel answered the prompt this gate is waiting on.
+
+        Without it the voice side keeps listening after the overlay has
+        approved, then times out and says "I did not get a clear
+        confirmation" — *after the action has already run*. The user is told
+        their approval failed while watching its effects. Two channels for one
+        question means one of them has to be told when the other answers."""
+
         self.history: list[Verdict] = []
         # Deliberately absent: any reference to StandingGrants. Voice cannot
         # create one, and the cheapest way to guarantee that is to not have
@@ -350,7 +360,7 @@ class VoiceApprovalGate:
 
         pending.consumed = True
         self._pending = None
-        self._broker.approve(pending.prompt, turn)
+        self._broker.approve(pending.prompt, turn, channel="voice")
         return self._record(Outcome.APPROVED, "approved by voice", pending=pending)
 
     def _record(
@@ -383,6 +393,28 @@ class VoiceApprovalGate:
     def cancel(self) -> None:
         self._pending = None
 
+    def answered_by(self, turn_id: str, args_digest: str, *, channel: str) -> bool:
+        """Another channel resolved this prompt. Stop waiting for a spoken one.
+
+        Matched on turn *and* digest, so an approval of some other action does
+        not silently satisfy the one being spoken about. Returns True if this
+        gate was in fact waiting on that prompt.
+        """
+        pending = self._pending
+        if pending is None:
+            return False
+        if pending.turn_id != turn_id or pending.token is None:
+            return False
+        if pending.prompt.args_digest != args_digest:
+            return False
+        self._pending = None
+        self.resolved_elsewhere.set()
+        self.history.append(Verdict(
+            outcome=Outcome.APPROVED,
+            reason=f"answered on the {channel} channel",
+        ))
+        return True
+
     # -- the seam --------------------------------------------------------
 
     def guard(
@@ -414,9 +446,16 @@ class VoiceApprovalGate:
         except ApprovalRequired as needed:
             prompt = needed.prompt
 
+        self.resolved_elsewhere.clear()
         self.arm(prompt, turn, speak=speak)
-        while self._pending is not None:
+        while True:
+            if self._pending is None:
+                # Another channel answered while we were arming. Fall through
+                # to re-authorize: if they approved, the broker knows.
+                break
             utterance = listen()
+            if self._pending is None:
+                break
             if utterance is None:
                 self.cancel()
                 raise ApprovalRequired(prompt)

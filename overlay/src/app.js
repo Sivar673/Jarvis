@@ -34,6 +34,18 @@ const els = {
 let currentTurn = null;
 let dismissTimer = null;
 let pendingApproval = null;
+let approveArmedAt = 0;
+
+// A click is as cheap as saying "yes". The overlay appears over whatever you
+// were working in, and it can appear *under your cursor* mid-click — so an
+// approval could be granted by a click that was aimed at something else
+// entirely. The voice channel answers this with a spoken token you cannot
+// produce by accident; the pointer equivalent is time.
+//
+// The Approve button is inert for this long after the prompt renders. Clicks
+// before then are ignored and do not restart the timer, so this delays an
+// approval by a third of a second and cannot be used to block one.
+const ARM_DELAY_MS = 350;
 
 // -- rendering helpers ---------------------------------------------------
 
@@ -142,9 +154,12 @@ const handlers = {
     }
 
     const buttons = el("div", "approval-buttons");
-    const yes = el("button", "approve", "Approve");
+    const yes = el("button", "approve disarmed", "Approve");
+    approveArmedAt = Date.now() + ARM_DELAY_MS;
+    setTimeout(() => yes.classList.remove("disarmed"), ARM_DELAY_MS);
     yes.addEventListener("click", () => {
       if (!pendingApproval) return;
+      if (Date.now() < approveArmedAt) return;   // see ARM_DELAY_MS
       invoke("approve", { args: pendingApproval });
       pendingApproval = null;
       clear(els.approval);

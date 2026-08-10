@@ -294,7 +294,8 @@ class Broker:
         record("approval_required", rule=rule, tier=tier.value, needs_fresh=needs_fresh)
         raise ApprovalRequired(prompt)
 
-    def approve(self, prompt: ApprovalPrompt, turn: TurnContext) -> None:
+    def approve(self, prompt: ApprovalPrompt, turn: TurnContext,
+                *, channel: str = "unknown") -> None:
         """Record that the user consented to exactly this prompt.
 
         The host calls this after showing `prompt.render()` and getting a yes.
@@ -314,6 +315,11 @@ class Broker:
         turn.record_approval(mint(prompt))
         self.audit.write(
             "approved",
+            # Which channel said yes. With more than one approval surface,
+            # "was this a spoken token or a click?" is the first question
+            # anyone asks after an incident, and a log that cannot answer it
+            # is a log that gets a shrug.
+            channel=channel,
             tool=prompt.tool,
             turn=turn.turn_id,
             args_digest=prompt.args_digest[:16],

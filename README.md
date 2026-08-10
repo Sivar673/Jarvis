@@ -652,6 +652,123 @@ the overlay renders blank rather than `$0.00` when nothing is configured: a
 cost display that invents a number is worse than one that shows nothing,
 because the user would trust it.
 
+## The overlay as an approval channel
+
+It is the **stronger** channel: typed and clicked, so no STT to mishear, no
+speaker for the assistant to hear itself through, no acoustic replay. Three of
+the four voice defences are therefore inapplicable — but they are not free.
+Each existed for a reason, and each reason needs an answer here or it is
+simply unguarded.
+
+| Voice defence | Why it exists | Overlay equivalent |
+|---|---|---|
+| distinctive token | "yes" is acoustically cheap and occurs by accident | **arming delay** — see below |
+| echo guard | the assistant can hear its own prompt | not applicable: no speaker in the loop |
+| confidence threshold | Whisper always returns *a* guess | not applicable: no recogniser |
+| speak-back with arguments | informed consent | **same requirement**, rendered not spoken |
+
+**A click is as cheap as "yes".** The overlay appears over whatever you were
+working in and can appear *under your cursor mid-click*, so an approval could
+be granted by a click aimed at something else entirely. The pointer equivalent
+of a token you cannot say by accident is time: the Approve button is inert for
+`ARM_DELAY_MS` (350ms) after the prompt renders. An early click is ignored and
+**does not restart the timer**, so this delays an approval and cannot be used
+to block one — a stuck mouse button must not become a denial of service on
+every approval.
+
+### Where the broker-origin constraint is enforced
+
+Three places, none of them in the overlay, because an overlay is a rendering
+surface and rendering surfaces get rewritten:
+
+1. **`publish` refuses the kind.** `approval_pending`, `approval_resolved` and
+   `halted` are broker-originated. A client that could forge one could put any
+   words it liked above an Approve button.
+2. **The event payload has exactly one key.** No `title`, `description`,
+   `summary` or `message` — nowhere for model prose to ride along and be
+   displayed as if the system had said it. Asserted by test on the key set,
+   not by inspection.
+3. **`approve` looks up a prompt the broker issued**, keyed by
+   `(turn_id, args_digest)`. The overlay *names* a prompt; it never describes
+   one. A digest harvested from one turn does not unlock the same action in
+   another.
+
+Argument *values* are model-influenced and must be — `mail.send(to=…)` has to
+show whatever was asked for, because that **is** the action. They go in
+through `textContent` and are clamped in CSS, so a value cannot escape its
+slot or push the Approve button off screen.
+
+### Can an overlay approval satisfy a voice-initiated prompt?
+
+**Yes.** Both channels resolve the same broker-held prompt keyed by turn and
+argument digest, so whichever answers is answering the same question about the
+same arguments. The audit records which one did — `channel` is now on the
+`approved` record, because "was this a spoken token or a click?" is the first
+question anyone asks after an incident.
+
+What makes it safe is not that the channels are equivalent; it is that neither
+holds the prompt. The prompt lives on the broker and a channel can only name
+it.
+
+**The failure mode this creates, and the fix.** Without more, the voice side
+keeps listening after the overlay has approved, times out, and says *"I did
+not get a clear confirmation, so I have not done it"* — **after the action has
+already run**. The user is told their approval failed while watching its
+effects. So `approval_resolved` is routed back to the voice gate
+([`VoiceBridge`](src/jarvis/voice/bridge.py) → `VoiceApprovalGate.answered_by`),
+matched on turn *and* digest so approving one action never silently satisfies
+the question being asked about another.
+
+### Mutation results
+
+| Mutation | Killed |
+|---|---|
+| `publish` no longer refuses broker-originated kinds | 4 |
+| `approve` accepts a client-supplied prompt | 2 |
+| Prompts keyed by digest alone, not by turn | 1 |
+| Approval event carries a free-text field | 1 |
+| Gate ignores another channel's resolution | 1 |
+| Cross-channel match ignores the digest | 1 |
+
+## What breaks first in Phase 4, when the memory tier lands
+
+Same exercise as last phase, and the same rule: predictions are only worth
+something if you come back and check them.
+
+**1. Memory is ingestion that outlives its turn — and taint does not.**
+`TurnRegistry` sweeps a turn after `TURN_IDLE_SECONDS` and taint dies with it.
+That is correct today because nothing survives a turn. A memory tier
+deliberately carries content forward, so the first thing that breaks is the
+central claim of the trust boundary: content read from a hostile page in turn
+1, written to memory, and recalled in turn 40 arrives **untainted**, because
+the taint was swept with the turn that ingested it. The boundary fails open
+and silently, exactly like the cross-process defect did. Memory needs to carry
+provenance per *record*, not per turn — which means `TaintSource` has to
+become durable, and Phase 1's "nothing on disk to steal" argument gets a
+second look.
+
+**2. `digest_args` stops being a stable key.** Approvals are bound to a hash
+of the arguments. If a memory tier lets the model say "send it to the usual
+address" and the recipient is resolved from memory *after* the prompt was
+shown, the digest covers the unresolved form and the approval no longer binds
+what happens. Any memory-substituted argument has to be resolved *before* the
+prompt is built, or the argument-binding guarantee is void.
+
+**3. Self-protection has no entry for the memory store.** `selfprotect.py`
+protects the policy, the audit log, the queue and the source. A memory store
+is writable state that steers future behaviour — closer to policy than to
+data — and an `fs.write` into it is currently an ordinary in-root write.
+
+**4. The audit chain's single writer becomes a bottleneck, not a race.** Every
+memory write presumably wants an audit record, and they all serialize through
+one lock in one process. The 26µs round trip is fine at four calls a turn; it
+is not obviously fine at memory-write rates. This one is a performance
+prediction and I have not measured it, which is precisely the kind of claim
+Phase 2 taught me to distrust.
+
+**Least likely to break:** the kill switch and the handle model. Both are
+indifferent to what a tool does with what it reads.
+
 ## What breaks first in Phase 3 — the predictions, and what happened
 
 > **Resolved in Phase 3 Step 1.** Predictions 1–3 were correct and are
@@ -806,6 +923,33 @@ verification is the fix and it is not here.
 **Nothing rate-limits prompting.** A model that proposes confirm-tier actions
 in a loop produces a stream of spoken prompts. `MAX_ATTEMPTS` bounds attempts
 within one approval, not approvals within a session.
+
+**Peer-uid authenticates the user, not the program.** Everything runs as one
+uid, so the broker cannot distinguish the overlay from anything else you run.
+Code-signature checks on the peer pid would fix it; not implemented.
+
+**The overlay's guarantees are checked statically, not at runtime.** The
+source checks catch `innerHTML` and policy-shaped code in *this* repo. They
+cannot see a compiled binary, and the one time they mattered most —
+the non-activating panel — they passed while the behaviour was broken. The
+runtime read-back added for the style mask is the pattern the rest of the
+overlay does not yet follow.
+
+**No mouse-position check on the arming delay.** 350ms defeats a click that
+was already in flight. It does not defeat a click 400ms later on a dialog that
+appeared under a stationary cursor. Requiring pointer *movement* onto the
+button would be strictly better and is not implemented.
+
+**`turn_finished` is client-published.** A client cannot forge an approval,
+but it can forge "the turn is over" and make the overlay dismiss. That is a
+nuisance rather than a capability — nothing about the turn actually ends — but
+it is a client-authored event with a UI effect, which is the category worth
+watching.
+
+**Nothing verifies the overlay is the overlay.** The event stream goes to any
+subscriber on the socket, which is any process running as you. A subscriber
+sees transcripts and tool arguments. Watching is not a capability in the
+authorization sense, but it is a disclosure surface.
 
 ## Permission tiers
 

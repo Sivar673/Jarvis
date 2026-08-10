@@ -38,10 +38,13 @@ from jarvis.service.client import BrokerClient
 class VoiceBridge:
     """Runs alongside a pipeline, translating both directions."""
 
-    def __init__(self, client: BrokerClient, pipeline, *, turn_id: str | None = None):
+    def __init__(self, client: BrokerClient, pipeline, *, turn_id: str | None = None,
+                 gate=None):
         self.client = client
         self.pipeline = pipeline
         self.turn_id = turn_id
+        self.gate = gate
+        self.cross_channel_resolutions = 0
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self.wake_requests = 0
@@ -68,8 +71,22 @@ class VoiceBridge:
             self.handle(event)
 
     def handle(self, event: dict[str, Any]) -> None:
-        """Act on one broker event. Only one kind is actionable."""
-        if event.get("event") != "wake_requested":
+        """Act on one broker event. Two kinds are actionable."""
+        kind = event.get("event")
+
+        if kind == "approval_resolved":
+            # Another channel answered a question this process is still
+            # speaking about. Without this the voice gate keeps listening,
+            # times out, and tells the user their approval failed — after the
+            # action has already run.
+            if self.gate is not None and self.gate.answered_by(
+                event.get("turn_id", ""), event.get("args_digest", ""),
+                channel=str(event.get("channel", "unknown")),
+            ):
+                self.cross_channel_resolutions += 1
+            return
+
+        if kind != "wake_requested":
             return
         self.wake_requests += 1
         if not self.pipeline.trigger(str(event.get("source", "hotkey"))):
