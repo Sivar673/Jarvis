@@ -44,6 +44,7 @@ from typing import Any
 from jarvis import selfprotect
 from jarvis.approval import ApprovalPrompt, mint
 from jarvis.audit import AuditLog
+from jarvis.chain import ProvenanceChain
 from jarvis.config import PolicyConfig
 from jarvis.errors import ApprovalRequired, Denied, KillSwitchEngaged
 from jarvis.killswitch import KillSwitch
@@ -167,6 +168,7 @@ class Broker:
     ):
         self.config = config
         self.audit = audit or AuditLog(config.audit_path)
+        self.chain = ProvenanceChain(self.audit)
         self.killswitch = killswitch or KillSwitch(config.killswitch_path)
         self.standing = standing or StandingGrants()
         # Deliberately no `approver` here. The broker never asks a human
@@ -180,6 +182,16 @@ class Broker:
         args_digest = digest_args(request.args)
         args_tainted = bool(request.tainted_args)
 
+        if turn.recorder is None:
+            # The broker owns the audit log, so it is the component that can
+            # make a turn's ingestions addressable. Attaching here as well as
+            # in `TurnRegistry.begin` covers the in-process path, where a
+            # `TurnContext` is constructed by whoever felt like it and would
+            # otherwise ingest without leaving an anchor. Attaching cannot
+            # change any decision — it only causes an extra log line — so it
+            # is safe ahead of the checks.
+            turn.recorder = self.chain.recorder
+
         def record(decision: str, **extra: Any) -> None:
             self.audit.write(
                 "authorize",
@@ -190,6 +202,7 @@ class Broker:
                 turn=turn.turn_id,
                 tainted=turn.is_tainted or args_tainted,
                 taint_sources=[s.describe() for s in turn.taint] or None,
+                taint_refs=turn.taint_refs or None,
                 args_digest=args_digest[:16],
                 **extra,
             )

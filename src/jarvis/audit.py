@@ -38,6 +38,25 @@ _REDACT_KEYS = {"password", "token", "secret", "api_key", "authorization", "cook
 _MAX_VALUE_LEN = 512
 
 
+def canonical(record: dict[str, Any]) -> str:
+    """The exact bytes a record's hash is taken over.
+
+    One function, three callers: the writer, `verify`, and the chain resolver
+    in chain.py. Phase 4 made a record's hash load-bearing at *lookup* time —
+    a memory record names an audit entry, and resolving it recomputes that
+    entry's hash — so a second, subtly different canonicalization would not
+    show up as a failing verify, it would show up as memory that cannot be
+    recalled. The three uses share this function so they cannot drift.
+    """
+    return json.dumps(record, sort_keys=True, default=str, separators=(",", ":"))
+
+
+def record_hash(record: dict[str, Any]) -> str:
+    """Hash of a record body. `hash` itself is never part of its own preimage."""
+    body = {k: v for k, v in record.items() if k != "hash"}
+    return hashlib.sha256(canonical(body).encode()).hexdigest()
+
+
 def _redact(args: dict[str, Any]) -> dict[str, Any]:
     """Keep the log useful without turning it into a second credential store."""
     out: dict[str, Any] = {}
@@ -89,10 +108,9 @@ class AuditLog:
             **fields,
         }
         record["prev"] = self._last_hash()
-        payload = json.dumps(record, sort_keys=True, default=str, separators=(",", ":"))
-        record["hash"] = hashlib.sha256(payload.encode()).hexdigest()
+        record["hash"] = record_hash(record)
 
-        line = json.dumps(record, sort_keys=True, default=str, separators=(",", ":")) + "\n"
+        line = canonical(record) + "\n"
         fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
             os.write(fd, line.encode())
@@ -118,11 +136,8 @@ class AuditLog:
                         f"prev mismatch: record claims {record.get('prev', '')[:12]}, "
                         f"chain expects {prev[:12]} — a preceding line was altered or removed"
                     )
-                stated = record.pop("hash", None)
-                recomputed = hashlib.sha256(
-                    json.dumps(record, sort_keys=True, default=str, separators=(",", ":")).encode()
-                ).hexdigest()
-                if stated != recomputed:
+                stated = record.get("hash")
+                if stated != record_hash(record):
                     return False, index, "record body does not match its own hash"
                 prev = stated
         return True, None, f"chain intact across {index} record(s)"

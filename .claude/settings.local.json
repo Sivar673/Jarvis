@@ -68,7 +68,11 @@
       "Bash(.venv/bin/python -m pytest -q tests/test_events.py)",
       "Bash(.venv/bin/python -m pytest -q tests/test_overlay_contract.py)",
       "Bash(JARVIS_BROKER_SOCKET=/tmp/definitely-not-here.sock ./overlay/src-tauri/target/release/jarvis-overlay)",
-      "Bash(echo \"exit=$?\")"
+      "Bash(echo \"exit=$?\")",
+      "Bash(python -)",
+      "Bash(.venv/bin/python -m pytest tests/test_durable_provenance.py -q)",
+      "Bash(.venv/bin/python /private/tmp/claude-501/-Users-rithish-Jarvis/2ac06833-5084-44d3-9e9c-da656d1346d5/scratchpad/mutate.py)",
+      "Bash(git commit -q -m ' *)"
     ]
   }
 }

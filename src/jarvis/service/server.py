@@ -62,7 +62,7 @@ from jarvis.broker import GRANT_TTL_SECONDS, Broker, ToolRequest
 from jarvis.config import PolicyConfig
 from jarvis.errors import ApprovalRequired, Denied, KillSwitchEngaged
 from jarvis.killswitch import KillSwitch
-from jarvis.provenance import Channel, TurnContext
+from jarvis.provenance import Channel, IngestRecorder, TurnContext
 from jarvis.service import events as ev
 from jarvis.service.events import CostTracker, EventBus, Pricing, Usage
 from jarvis.service.handles import HandleTable, RedemptionError
@@ -103,13 +103,19 @@ class TurnRegistry:
     rather than becoming a code-review item.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, recorder: IngestRecorder | None = None) -> None:
         self._turns: dict[str, TurnContext] = {}
         self._touched: dict[str, float] = {}
         self._lock = threading.Lock()
+        self._recorder = recorder
+        """Anchors each ingestion in the audit log — see chain.py.
+
+        Without it a turn's taint is only ever *this object's* memory, and
+        this object sweeps. That is the Phase 4 defect: sweeping a turn used
+        to be free because nothing outlived it."""
 
     def begin(self, *, user_present: bool) -> TurnContext:
-        turn = TurnContext(user_present=user_present)
+        turn = TurnContext(user_present=user_present, recorder=self._recorder)
         with self._lock:
             self._sweep_locked()
             self._turns[turn.turn_id] = turn
@@ -157,7 +163,8 @@ class BrokerService:
         self.standing = standing or StandingGrants()      # the only session
         self.broker = Broker(config, audit=self.audit,
                              killswitch=self.killswitch, standing=self.standing)
-        self.turns = TurnRegistry()                        # the only taint store
+        self.chain = self.broker.chain                     # the durable half
+        self.turns = TurnRegistry(self.chain.recorder)     # the live half
         self.handles = HandleTable(ttl=GRANT_TTL_SECONDS)
         self.bus = EventBus()
         self.cost = CostTracker(pricing)

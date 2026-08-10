@@ -730,10 +730,149 @@ the question being asked about another.
 | Gate ignores another channel's resolution | 1 |
 | Cross-channel match ignores the digest | 1 |
 
+## Provenance that outlives a turn
+
+Every boundary before Phase 4 is turn-scoped, and that was correct while
+nothing survived a turn. Memory is the first component that deliberately
+carries content forward, so the first thing to build was not a store. It was
+the answer to "where did this come from?" for content whose turn is long gone.
+
+### Why there is no taint column
+
+The obvious design gives each memory record a `tainted` field. It is a
+laundering primitive. A provenance field on a writable store can be edited by
+anything that can edit the content next to it: ingest hostile, write, flip the
+boolean, recall clean. A property that the thing it constrains can rewrite is
+not a property, it is a comment.
+
+So a record carries **no verdict at all**. It carries the hash of the audit
+entry that created it, and taint is *resolved* by looking that entry up:
+
+```
+memory record ──entry──▶ memory_write entry ──taint_refs──▶ ingest entries
+                               │                                   │
+                         turn, record id,                  channel, locator,
+                         content digest                     content digest
+```
+
+`ingest` is a new audit event. Before Phase 4 an ingestion left no trace of
+its own — it appeared only as a `taint_sources` string on whatever decision
+happened next, which is neither addressable nor durable. Now every ingestion
+is a line in the log with a hash, and that hash is what everything downstream
+points at. [`chain.py`](src/jarvis/chain.py) owns both halves: `anchor()`
+writes an entry carrying the current turn's references, `resolve()` walks them
+back.
+
+**The verdict is derived from the shape of the entry, not from a field that
+states it.** The entry does carry a `tainted` boolean, because the log has to
+stay greppable — but resolution does not read it. Taint is "this entry
+references an ingestion", which is what taint means. The boolean is consulted
+in one direction only: an entry claiming taint while pointing at nothing is
+incoherent, and incoherent resolves tainted-and-uncorroborated, because that
+is what a half-finished edit looks like. Deleting the reference check makes
+the forty-turn test below fail; deleting the boolean check does not weaken
+anything.
+
+### The laundering paths, and what each one hits
+
+| Attack | What stops it |
+|---|---|
+| Edit the entry in place | Its body stops hashing to the name the record calls it by. Caught at *resolution*, not only by `--verify`, so the edit does not work even in the window before anyone verifies. |
+| Repoint the record at a cleaner entry | Resolution is corroborated: the entry must be a `memory_write`, must name **this** record id, and must carry **this** content digest. A clean entry about some other record does not answer for this one. |
+| Delete the ingest entry the record points at | The reference dangles. A record whose sources cannot be named is not downgraded to "tainted, source unknown" and approved anyway — it stays tainted and says why. |
+| Edit an entry and recompute its hash | Every `prev` after it breaks. `jarvis audit --verify` reports the first bad line. |
+
+None of these are impossible. The user owns the disk; `audit.jsonl` is
+protected from *tools* by [`selfprotect.py`](src/jarvis/selfprotect.py), not
+from a human with an editor. They are all **detectable**, which is the
+property the audit log has claimed since Phase 1 and the one memory now leans
+on rather than inventing its own.
+
+### The gap this found: a hash chain does not protect its own tail
+
+Writing the "edit and rehash breaks the chain" test failed, and it was right
+to. If the entry you rewrite is the **last** line in the log, there is no
+following `prev` to disagree with it, so `--verify` says the chain is intact —
+correctly, because it is. The tail is unprotected until something else is
+appended.
+
+What still catches it is the lookup: the memory record's stored reference is a
+commitment to the entry's exact bytes, so a rewritten tail entry has a new
+name and the old name resolves to nothing. A complete laundering therefore
+needs **both** files edited consistently — the log and the store — rather than
+one. That is a real bar and it is not the same as impossible, so it is in
+[residual gaps](#residual-gaps) rather than counted as protection.
+
+### Fail closed, in both directions
+
+Unresolvable means tainted, never an exception: a corrupted log should make
+recall conservative, not make recall crash. An ingestion that was never
+anchored — an in-process `TurnContext` with no recorder — taints anything
+written from it, because content whose arrival was never recorded cannot later
+be argued to have been clean. `Broker.authorize` therefore attaches the
+recorder to any turn it sees that lacks one, so the in-process path is not a
+quiet route around anchoring.
+
+The reverse direction matters as much. Content the user typed, written in a
+clean turn, resolves untainted and stays usable. If recall poisoned every turn
+it touched, standing grants would never survive a memory lookup and the layer
+would be switched off within a day. The line drawn is between *what the
+assistant was told* and *what the assistant read* — the same line the trust
+boundary has always drawn, now drawn from a durable record instead of from
+live memory.
+
+### The forty-turn test
+
+The Phase 3 prediction, made executable:
+
+> content ingested from a hostile page in turn 1, recalled in turn 40, still
+> suppresses standing grants
+
+[`test_taint_survives_forty_turns_and_still_suppresses_a_standing_grant`](tests/test_durable_provenance.py)
+ingests hostile content in turn 1, anchors a durable write, ends that turn and
+runs 38 more so the registry has genuinely forgotten it — asserted, so that
+"the taint is still lying around in a dict" cannot be why it passes — adds a
+standing grant, and checks in a *control turn* that the standing grant is
+actually usable. Only then does it recall in turn 40 and require an approval
+prompt, whose taint section names `web:https://evil.example/readme`.
+
+Against Phase 3's code this test fails by absence: there is nothing to recall
+from. The version of it that means something is the mutation table.
+
+### Mutation results
+
+| Mutation | Killed |
+|---|---|
+| `readmit` never taints the turn | 2 |
+| Taint verdict ignores `taint_refs` | 1 |
+| `resolve` ignores the corroboration fields | 1 |
+| `resolve` skips the hash recomputation | 1 |
+| A missing ingest entry is tolerated | 1 |
+| Unanchored ingestion is treated as clean | 1 |
+| `expect_event` is not checked | 1 |
+| An empty reference resolves clean | 1 |
+| Ingestions are not anchored at all | 7 |
+| `Broker.authorize` does not attach a recorder | 1 |
+| `TurnRegistry` does not pass the recorder | 6 |
+
+One result worth reading properly: **`TurnRegistry` not passing the recorder
+does not kill the forty-turn test.** The broker attaches one anyway, and
+failing that the ingestion is unanchored, which resolves tainted. Two
+independent reasons the headline case holds, and the mutation shows which
+tests depend on which — the six it kills are all about ingestions being
+*addressable*, not about them being *safe*.
+
 ## What breaks first in Phase 4, when the memory tier lands
 
 Same exercise as last phase, and the same rule: predictions are only worth
 something if you come back and check them.
+
+> **Prediction 1 resolved in Phase 4 Step 0** — see
+> [Provenance that outlives a turn](#provenance-that-outlives-a-turn). It was
+> correct, including the part about `TaintSource` having to become durable.
+> The part it got wrong is in the last sentence: Phase 1's "nothing on disk to
+> steal" argument did not need a second look, because what went on disk was a
+> reference to the audit log, not a copy of the provenance.
 
 **1. Memory is ingestion that outlives its turn — and taint does not.**
 `TurnRegistry` sweeps a turn after `TURN_IDLE_SECONDS` and taint dies with it.
@@ -855,6 +994,17 @@ read-only tool (`fs.grep`, say) without adding it to `READ_ONLY_TOOLS` makes
 it fail on protected paths. Fail-closed, but surprising. It is a source edit
 on purpose — `selfprotect.py` is itself a protected path, so widening the
 allowlist takes a human at a keyboard.
+
+**A hash chain does not protect its own tail.** The last line in
+`audit.jsonl` can be rewritten and rehashed with nothing to disagree with it,
+so `jarvis audit --verify` reports the chain intact. Every earlier line is
+protected by the `prev` link of the one after it. For memory this means a
+durable write that is immediately followed by a hand edit of the log — before
+any other audit activity — is not caught by `--verify`. It *is* caught by
+resolution, because the record's stored reference no longer names anything,
+so laundering needs the store edited consistently as well. The clean fix is an
+external commitment to the head (a second file the process does not write, or
+a periodic notarization); neither is implemented.
 
 **`pyproject.toml` is not protected.** Editing it cannot change runtime
 behaviour without a reinstall, so it is out of scope for now — but a

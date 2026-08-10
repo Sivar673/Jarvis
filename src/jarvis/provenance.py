@@ -28,6 +28,18 @@ untrusted text caused a specific argument. Precise dataflow taint through an
 LLM is not achievable, so the model here is conservative: once a turn touches
 untrusted content, every confirm-tier action in that turn is treated as
 potentially attacker-influenced.
+
+## What Phase 4 changed here
+
+Everything above is turn-scoped, and that was correct while nothing survived a
+turn. Memory deliberately carries content forward, so a `TaintSource` now
+carries an `entry`: the hash of the audit record written when the content
+arrived. That hash is the durable half of provenance. The list in a
+`TurnContext` still dies with the turn; the anchor in the log does not, and
+`chain.py` resolves taint from it in turn 40 for content ingested in turn 1.
+
+Note what did *not* get added: a taint field on anything storable. See
+chain.py for why that distinction is the whole design.
 """
 
 from __future__ import annotations
@@ -36,8 +48,8 @@ import enum
 import hashlib
 import json
 import uuid
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable
 
 from jarvis.tiers import Origin
 
@@ -60,6 +72,11 @@ class Channel(enum.Enum):
     BROWSER_DOM = "browser_dom"
     EMAIL = "email"
     TOOL_RESULT = "tool_result"
+    MEMORY = "memory"
+    """Content recalled from the durable store. Untrusted like any other
+    channel — what makes it different is *when* it was untrusted. See
+    chain.py; a recalled record's taint is resolved from the audit entry that
+    created it, not from the turn doing the recalling."""
 
 
 @dataclass(frozen=True)
@@ -72,6 +89,21 @@ class TaintSource:
     """SHA-256 of the ingested bytes, so the audit log can prove which
     content was in play without storing the content itself."""
 
+    entry: str = ""
+    """Hash of the audit entry recording this ingestion. The *anchor*.
+
+    Empty means the ingestion was never written to the log — in-process use
+    with no audit sink, mostly — and anything durable that references an
+    unanchored source is treated as tainted regardless of what else it says.
+    Fail closed: content whose arrival was never recorded cannot later be
+    argued to have been clean.
+
+    This is not a taint flag by another name. It says *where the record of the
+    ingestion lives*, and the record is in a hash chain. Setting it to a
+    friendlier value does not make anything clean; it makes the reference
+    dangle, and a dangling reference resolves tainted.
+    """
+
     def describe(self) -> str:
         return f"{self.channel.value}:{self.locator}"
 
@@ -83,6 +115,13 @@ class TaintSource:
             locator=locator,
             digest=hashlib.sha256(raw).hexdigest()[:16],
         )
+
+
+IngestRecorder = Callable[["TaintSource", "TurnContext"], str]
+"""Writes one ingestion to the audit log and returns that entry's hash.
+
+Injected rather than imported so `provenance.py` keeps knowing nothing about
+storage. `chain.ProvenanceChain.recorder` is the implementation."""
 
 
 def digest_args(args: dict[str, Any]) -> str:
@@ -120,11 +159,29 @@ class TurnContext:
     stamps this on the first attended turn it sees. See standing.py."""
 
     taint: list[TaintSource] = field(default_factory=list)
+    recorder: IngestRecorder | None = field(default=None, repr=False)
+    """Anchors each ingestion in the audit log. Set by whoever owns the log —
+    `TurnRegistry` on the service side, `Broker.authorize` for in-process use.
+
+    Optional because `TurnContext` must stay constructible in a test without a
+    filesystem. Its absence is not silent: an unanchored source resolves
+    tainted forever after, which is the safe direction."""
+
     _approvals: dict[str, "Approval"] = field(default_factory=dict, repr=False)
 
     @property
     def is_tainted(self) -> bool:
         return bool(self.taint)
+
+    @property
+    def taint_refs(self) -> list[str]:
+        """Audit anchors for everything this turn has ingested."""
+        return [s.entry for s in self.taint if s.entry]
+
+    @property
+    def taint_unanchored(self) -> bool:
+        """True if anything ingested here was never written to the log."""
+        return any(not s.entry for s in self.taint)
 
     def ingest(self, channel: Channel, locator: str, content: str | bytes) -> TaintSource:
         """Record untrusted content entering the turn.
@@ -135,6 +192,23 @@ class TurnContext:
         rather than leaving it to individual tools.
         """
         source = TaintSource.of(channel, locator, content)
+        if self.recorder is not None:
+            source = replace(source, entry=self.recorder(source, self))
+        self.taint.append(source)
+        return source
+
+    def carry(self, source: TaintSource) -> TaintSource:
+        """Attach a source that was anchored somewhere else.
+
+        Used by durable recall: the anchor for recalled content is a `recall`
+        entry that references the entry which created the record, and writing
+        a second `ingest` entry for the same event would put a link in the
+        chain that points at nothing in particular. Recall builds its own
+        anchor and hands the finished source here.
+
+        Deliberately not a general "trust me" door: it takes a `TaintSource`,
+        so the only thing it can do is *add* taint to a turn.
+        """
         self.taint.append(source)
         return source
 
