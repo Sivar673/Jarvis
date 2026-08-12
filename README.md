@@ -862,6 +862,103 @@ independent reasons the headline case holds, and the mutation shows which
 tests depend on which — the six it kills are all about ingestions being
 *addressable*, not about them being *safe*.
 
+## No argument may resolve after the prompt is built
+
+An approval is bound to `digest_args`. That binding is why approving "send
+mail to alice" cannot be replayed to send mail to mallory — and it is worth
+exactly as much as the claim that the arguments in the prompt are the
+arguments the executor acts on. Nothing enforced that claim.
+
+Memory substitution is one instance: "send it to the usual address", with the
+lookup happening after the prompt was rendered. Phase 6 has another: a glob
+approved as a string and expanded at execute time against whatever the
+directory holds by then. The rule is the same rule, so it is written once, in
+[`resolution.py`](src/jarvis/resolution.py), and enforced at the broker as
+check 2 — after the kill switch, before everything else.
+
+### Three shapes
+
+**A promise passed as an argument.** `freeze()` refuses anything that is not a
+value: strings, numbers, booleans, null, paths, and lists or maps of those are
+authorizable, and nothing else is. This is deliberately a whitelist of values
+rather than a blocklist of known-bad types — the property that matters is "can
+this hold a different value by the time the executor reads it", and that is
+true of every object. `Deferred` exists so a component that genuinely has an
+unresolved reference can say so and be refused loudly, rather than passing a
+plausible-looking string.
+
+The old `digest_args` handed unknown types to `json.dumps(default=repr)`. Two
+different objects with the same repr — or one object before and after a
+mutation — produced the same digest. A silent fallback in the middle of an
+integrity check is the wrong kind of forgiving, and
+[a test](tests/test_resolution.py) runs the old body next to the new one to
+show the difference rather than assert it.
+
+**A pattern that expands later.** Declared in `ToolRequest.glob_args`,
+expanded by the broker, and the *expansion* is what enters `resolved_args`,
+the digest, and the prompt. Every match runs the same path checks a literal
+argument would, so a glob is not a route to a path a literal could not reach.
+A match that fails any check denies the **whole call** rather than being
+dropped from the set: silently narrowing would show the user a list the layer
+already knew was not the list the assistant asked for, and a glob that reaches
+a credential file is a glob aimed at one. The executor reads
+`Grant.expansion()`, which raises for an undeclared argument — the same trick
+`Grant.facts()` uses for paths, for the same reason.
+
+Worth writing down because it will bite someone in Phase 6:
+**`pathlib.Path.glob("*")` matches dotfiles, and `sh` does not.** Anyone
+carrying shell intuitions into a glob-taking tool will think `*` is a safe
+pattern to offer. It reaches `.env`. That is an argument for checking the
+expansion path by path rather than vetting the pattern, which is what this
+does — but the surprise is real and has [its own test](tests/test_resolution.py).
+
+**A value that re-resolves later.** This one was a live defect, not an unbuilt
+feature. The digest was taken over the *raw* arguments while the prompt showed
+the *resolved* ones, so:
+
+1. `fs.write(path="link.txt")` → prompt shows `/root/real.txt`, user approves
+2. the symlink is repointed at `/root/other.txt`
+3. the retry re-resolves to a different file — under a digest the approval
+   still matches, because the raw string never changed
+
+The digest now covers the post-resolution arguments, so step 3 stops matching
+and the user is asked again, with the new target in the prompt. Tool rules are
+matched on resolved arguments for the same reason.
+
+### What this cannot catch, and why that is survivable
+
+A host that resolves "the usual address" after the prompt and passes the
+result as an ordinary string is indistinguishable from a host that always
+meant that string. Nothing here detects it. What happens instead is that the
+digest differs from the one in the prompt, the in-turn approval does not
+match, and the user is asked again — annoying, and closed. That direction is
+[asserted in a test](tests/test_resolution.py) so the difference between
+failing closed and failing open does not quietly erode.
+
+### Mutation results
+
+| Mutation | Killed |
+|---|---|
+| `freeze` accepts any object (repr fallback restored) | 2 |
+| `Deferred` is passed through instead of refused | 1 |
+| Nesting depth is unbounded | 1 |
+| `freeze` returns the caller's dict rather than a copy | 1 |
+| The broker does not refuse a late argument | 4 |
+| The digest covers raw args, not resolved ones | 2 |
+| Tool rules match raw args again | 1 |
+| Globs are not expanded at all | 6 |
+| A denied match is dropped instead of denying the call | 2 |
+| `Grant.expansion` falls back instead of raising | 1 |
+| The kill switch is checked after resolution | 1 |
+
+"Tool rules match raw args again" **survived the first pass**. The test meant
+to catch it used `src/../secrets/notes.md`, which contains the literal
+`/secrets/` before resolution as well as after, so it passed whichever
+arguments the rule was matched against. Replaced with a symlink, where nothing
+in the requested string says `secrets`. This is the second time in this
+project that a test asserting the right conclusion was reading the wrong
+input, and both times only mutation found it.
+
 ## What breaks first in Phase 4, when the memory tier lands
 
 Same exercise as last phase, and the same rule: predictions are only worth
@@ -885,6 +982,12 @@ and silently, exactly like the cross-process defect did. Memory needs to carry
 provenance per *record*, not per turn — which means `TaintSource` has to
 become durable, and Phase 1's "nothing on disk to steal" argument gets a
 second look.
+
+> **Prediction 2 resolved in Phase 4 Step 1** — see
+> [No argument may resolve after the prompt is built](#no-argument-may-resolve-after-the-prompt-is-built).
+> Correct, and it understated the problem twice: the same hole already existed
+> for symlinked path arguments without any memory tier involved, and
+> `digest_args` was additionally unstable for any argument that was not JSON.
 
 **2. `digest_args` stops being a stable key.** Approvals are bound to a hash
 of the arguments. If a memory tier lets the model say "send it to the usual

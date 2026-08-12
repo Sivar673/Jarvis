@@ -208,6 +208,19 @@ def test_the_digest_covers_the_expansion_not_the_pattern(broker, turn, workspace
     assert second.value.prompt.args_digest != first.value.prompt.args_digest
 
 
+def test_pathlib_globs_match_dotfiles_unlike_the_shell(workspace):
+    """Stated as its own test because it is a trap, and because the test below
+    depends on it.
+
+    `sh` does not expand `*` onto `.env`; `pathlib.Path.glob` does. Anyone
+    adding a glob-taking tool in Phase 6 will carry shell intuitions into it
+    and conclude that `*` is a safe pattern to hand a user. It is not — which
+    is an argument for the expansion being checked path by path rather than
+    for the pattern being vetted.
+    """
+    assert ".env" in [p.name for p in workspace["root"].glob("*")]
+
+
 def test_a_glob_reaching_a_denied_path_denies_the_whole_call(broker, turn, workspace):
     """Not silently narrowed. A glob that reaches a credential file is a glob
     aimed at one, and a prompt showing the survivors would be a prompt about a
@@ -216,16 +229,25 @@ def test_a_glob_reaching_a_denied_path_denies_the_whole_call(broker, turn, works
                           origin=Origin.USER_DIRECTED, glob_args=("pattern",))
     with pytest.raises(Denied) as raised:
         broker.authorize(request, turn)
-    assert ".env" in str(raised.value)
-    assert raised.value.rule.startswith("deny:")
+    assert raised.value.rule == "deny:.env", (
+        "the whole-call denial fired on some other path; this test is only "
+        "about the deny-pattern branch"
+    )
+    assert str(workspace["root"] / ".env") in str(raised.value)
 
 
 def test_a_glob_cannot_escape_the_roots(broker, turn, workspace):
+    """`..` inside a pattern is expanded by pathlib rather than rejected, so
+    containment has to be judged on the matches, not on the pattern."""
     request = ToolRequest(tool="fs.read", args={"pattern": "../outside/*"},
                           origin=Origin.USER_DIRECTED, glob_args=("pattern",))
     with pytest.raises(Denied) as raised:
         broker.authorize(request, turn)
-    assert raised.value.rule in ("roots.outside", "glob.unanchored")
+    assert raised.value.rule == "roots.outside", (
+        "the pattern was refused before it expanded; that would mean the "
+        "containment check never ran on the matches"
+    )
+    assert "secret.txt" in str(raised.value)
 
 
 def test_an_undeclared_glob_cannot_be_expanded_by_the_executor(broker, turn,
@@ -316,23 +338,33 @@ def test_resolving_late_and_passing_a_string_fails_closed(broker, turn, workspac
 
 
 def test_a_path_rule_cannot_be_dodged_by_spelling(config, broker, turn, workspace):
-    """Tool rules match resolved arguments now. `when={"path": "secrets"}`
-    against a raw string would miss `src/../secrets`."""
+    """Tool rules match resolved arguments now.
+
+    The first version of this test used `src/../secrets/notes.md`, which
+    contains the literal `/secrets/` before resolution as well as after — so
+    it passed whichever arguments the rule was matched against, and a mutation
+    that reverted the fix survived it. A symlink is the case that actually
+    discriminates: nothing in the requested string says `secrets`.
+    """
     from jarvis.config import ToolRule
     from jarvis.tiers import Tier
 
     target = workspace["root"] / "secrets"
     target.mkdir()
     (target / "notes.md").write_text("x")
+    (workspace["root"] / "shortcut").symlink_to(target)
+
+    requested = str(workspace["root"] / "shortcut" / "notes.md")
+    assert "secrets" not in requested
+
     config.tool_rules.append(
         ToolRule(tool="fs.read", tier=Tier.NEVER, when={"path": "/secrets/"})
     )
 
-    with pytest.raises(Denied):
+    with pytest.raises(Denied) as raised:
         broker.authorize(
-            ToolRequest(tool="fs.read",
-                        args={"path": str(workspace["root"] / "src" / ".." / "secrets"
-                                          / "notes.md")},
+            ToolRequest(tool="fs.read", args={"path": requested},
                         origin=Origin.USER_DIRECTED, path_args=("path",)),
             turn,
         )
+    assert "never-tier" in str(raised.value)

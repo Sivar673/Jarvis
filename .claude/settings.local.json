@@ -74,7 +74,10 @@
       "Bash(.venv/bin/python /private/tmp/claude-501/-Users-rithish-Jarvis/2ac06833-5084-44d3-9e9c-da656d1346d5/scratchpad/mutate.py)",
       "Bash(git commit -q -m ' *)",
       "Bash(.venv/bin/python -c \"import jarvis.provenance\")",
-      "Bash(.venv/bin/python -m pytest tests/test_resolution.py -q)"
+      "Bash(.venv/bin/python -m pytest tests/test_resolution.py -q)",
+      "Bash(.venv/bin/python /private/tmp/claude-501/-Users-rithish-Jarvis/2ac06833-5084-44d3-9e9c-da656d1346d5/scratchpad/mutate1.py)",
+      "Bash(cp src/jarvis/broker.py /tmp/b.bak)",
+      "Bash(.venv/bin/python -m pytest -q --tb=no)"
     ]
   }
 }
