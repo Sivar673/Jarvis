@@ -46,11 +46,11 @@ from __future__ import annotations
 
 import enum
 import hashlib
-import json
 import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
+from jarvis.resolution import digest_args
 from jarvis.tiers import Origin
 
 
@@ -124,16 +124,15 @@ Injected rather than imported so `provenance.py` keeps knowing nothing about
 storage. `chain.ProvenanceChain.recorder` is the implementation."""
 
 
-def digest_args(args: dict[str, Any]) -> str:
-    """Stable digest of a call's arguments.
-
-    An approval is bound to this value, so approving "send mail to alice"
-    cannot be replayed to send mail to mallory. Keys are sorted and the
-    encoding is canonical; non-JSON values fall back to repr, which is stable
-    enough for the dataclasses and paths actually passed here.
-    """
-    canonical = json.dumps(args, sort_keys=True, default=repr, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode()).hexdigest()
+__all__ = [
+    "Approval", "Channel", "IngestRecorder", "TaintSource", "Trust",
+    "TurnContext", "digest_args",
+]
+"""`digest_args` moved to resolution.py in Phase 4 Step 1 and is re-exported
+here because "the digest an approval is bound to" is a provenance concept and
+every existing caller imports it from this module. What changed is what it
+refuses: see resolution.py. The old implementation fell back to `repr` for
+anything it could not serialize, which digested a live object by its address."""
 
 
 @dataclass

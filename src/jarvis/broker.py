@@ -8,23 +8,30 @@ type error rather than a review finding.
 Order of evaluation, strictest first:
 
     1. kill switch            engaged -> nothing runs, full stop
-    2. self-protection        policy.toml, the audit log and the enforcement
+    2. resolution             every argument must already be a value; anything
+                              that would resolve after the prompt is built is
+                              a hard error, and declared globs are expanded
+                              here so the expansion is what gets approved
+    3. self-protection        policy.toml, the audit log and the enforcement
                               source are refused to every tool but the three
                               read-only ones, independent of root membership
-    3. filesystem containment resolve args, deny outside roots
-    4. deny patterns          credential paths, always NEVER
-    5. read-only roots        writes into them are NEVER
-    6. tool rules             strictest matching rule from policy.toml
-    7. tier dispatch          AUTO grants; NEVER denies; CONFIRM needs approval
-    8. trust boundary         tainted/inferred CONFIRM needs *fresh*, in-turn,
+    4. filesystem containment resolve args, deny outside roots
+    5. deny patterns          credential paths, always NEVER
+    6. read-only roots        writes into them are NEVER
+    7. tool rules             strictest matching rule from policy.toml
+    8. tier dispatch          AUTO grants; NEVER denies; CONFIRM needs approval
+    9. trust boundary         tainted/inferred CONFIRM needs *fresh*, in-turn,
                               argument-bound approval — a standing grant is
                               not accepted
 
-Check 2 is new in Phase 2 Step 0 and is inserted at the front rather than
-woven in: it is an unconditional refusal, so placing it first cannot change
-the outcome of any call that was already denied, only of calls that were
-wrongly allowed. The relative order of the checks that existed before is
-unchanged; they are renumbered, not reordered.
+Check 3 is from Phase 2 Step 0 and check 2 from Phase 4 Step 1; both are
+inserted at the front rather than woven in. Each is an unconditional refusal,
+so placing it early cannot change the outcome of any call that was already
+denied, only of calls that were wrongly allowed. The relative order of the
+checks that existed before is unchanged; they are renumbered, not reordered.
+
+One thing check 2 also moved: the digest an approval binds is now taken over
+the arguments *after* resolution and expansion, not before. See resolution.py.
 
 `StandingGrants.attach` also runs, immediately after the kill switch. It is
 not a check — it makes no allow/deny decision and can only *shrink* the set
@@ -55,7 +62,8 @@ from jarvis.paths import (
     fold_always,
     resolve,
 )
-from jarvis.provenance import TurnContext, digest_args
+from jarvis.provenance import TurnContext
+from jarvis.resolution import LateResolution, digest, freeze
 from jarvis.standing import StandingGrants
 from jarvis.tiers import Origin, Tier
 
@@ -75,6 +83,14 @@ class ToolRequest:
 
     tainted_args: frozenset[str] = frozenset()
     """Args whose values came from untrusted content. See provenance.py."""
+
+    glob_args: tuple[str, ...] = ()
+    """Names of args holding patterns that expand to a set of paths.
+
+    Expanded by the broker *before* the prompt is built, and the expansion is
+    what enters `resolved_args`, the digest and the prompt. See resolution.py:
+    an argument that expands after the user has answered is an argument the
+    user did not approve."""
 
 
 _MINT = object()
@@ -113,6 +129,13 @@ class Grant:
     issued_at: float
     expires_at: float
     path_facts: dict[str, ResolvedPath] = field(default_factory=dict)
+    expansions: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    """What each declared glob argument expanded to, at check time.
+
+    Read through `expansion()`, never off `resolved_args` directly, so an
+    executor asking about an argument nobody declared gets a refusal instead
+    of a pattern it would then expand itself."""
+
     via: str = ""
     """How authorization was reached: auto, in_turn_approval, standing_grant.
 
@@ -153,6 +176,23 @@ class Grant:
             )
         return self.path_facts[arg_name]
 
+    def expansion(self, arg_name: str) -> tuple[str, ...]:
+        """The file set a glob argument was approved for.
+
+        Raises for an argument the broker never expanded, for the same reason
+        `facts()` does: an executor that falls back to expanding the pattern
+        itself would be acting on whatever the directory holds now, not on
+        what the user saw. See resolution.py.
+        """
+        if arg_name not in self.expansions:
+            raise Denied(
+                f"{self.tool}: {arg_name!r} was not expanded at authorization; "
+                f"the tool spec must declare it in glob_args. Expanding it here "
+                f"would act on a different file set than the one approved.",
+                rule="grant.unexpanded_glob",
+            )
+        return self.expansions[arg_name]
+
 
 GRANT_TTL_SECONDS = 120.0
 
@@ -179,7 +219,19 @@ class Broker:
     # -- enforcement -----------------------------------------------------
 
     def authorize(self, request: ToolRequest, turn: TurnContext) -> Grant:
-        args_digest = digest_args(request.args)
+        # Freeze before anything else looks at the arguments. Every later step
+        # — the digest, the containment check, the prompt, the grant — reads
+        # `frozen`, so there is one object in play and no opportunity for the
+        # caller's dict to say something different afterwards. `late` is held
+        # rather than raised so the kill switch still gets to answer first;
+        # halting is stricter than refusing.
+        try:
+            frozen = freeze(request.args)
+            late: LateResolution | None = None
+        except LateResolution as exc:
+            frozen, late = {}, exc
+
+        args_digest = digest(frozen) if late is None else ""
         args_tainted = bool(request.tainted_args)
 
         if turn.recorder is None:
@@ -197,7 +249,9 @@ class Broker:
                 "authorize",
                 decision=decision,
                 tool=request.tool,
-                args=dict(request.args),
+                # The frozen form, not the caller's. If they differ, the log
+                # should say what was decided about.
+                args=frozen if late is None else {k: str(v) for k, v in request.args.items()},
                 origin=request.origin.value,
                 turn=turn.turn_id,
                 tainted=turn.is_tainted or args_tainted,
@@ -227,11 +281,21 @@ class Broker:
             self.audit.write("session_detached", session=self.standing.session_id,
                              reason=detached, turn=turn.turn_id)
 
+        # 2a. Resolution. An argument that would resolve after the prompt is
+        #     built voids the argument binding an approval rests on, so it is
+        #     refused outright rather than digested in its unresolved form.
+        #     Placed after the kill switch and before every other check: a
+        #     refusal here means the request was never coherent enough to
+        #     decide about. See resolution.py.
+        if late is not None:
+            record("denied", reason=str(late), rule=late.rule)
+            raise late
+
         # 2. Self-protection. 3/4/5. Containment, deny patterns, read-only roots.
-        resolved_args = dict(request.args)
+        resolved_args = dict(frozen)
         path_facts: dict[str, ResolvedPath] = {}
         for arg_name in request.path_args:
-            raw = request.args.get(arg_name)
+            raw = frozen.get(arg_name)
             if raw is None:
                 continue
             verdict = self._check_path(str(raw), writes=request.writes, tool=request.tool)
@@ -241,8 +305,36 @@ class Broker:
             resolved_args[arg_name] = str(verdict.path)
             path_facts[arg_name] = verdict.resolved
 
-        # 5. Tool rules.
-        tier, rule = self.config.tier_for_tool(request.tool, request.args)
+        # 2b. Expansion, for the same reason. The pattern is replaced by what
+        #     it matched now, and every match goes through the same path
+        #     checks — a glob is not a way to reach a path a literal argument
+        #     could not.
+        expansions: dict[str, tuple[str, ...]] = {}
+        for arg_name in request.glob_args:
+            raw = frozen.get(arg_name)
+            if raw is None:
+                continue
+            try:
+                matched = self._expand(str(raw), writes=request.writes, tool=request.tool)
+            except Denied as exc:
+                record("denied", reason=str(exc), rule=exc.rule or "glob.denied",
+                       glob=str(raw))
+                raise
+            expansions[arg_name] = matched
+            resolved_args[arg_name] = list(matched)
+
+        # The digest an approval binds is taken over the *post*-resolution
+        # arguments. Before Phase 4 it was taken over the raw ones, which was
+        # a hole the same shape as the glob case and older: the prompt showed
+        # the resolved path while the approval bound the string. A symlink
+        # swapped between the prompt and the retry re-resolved to a different
+        # file under a digest the approval still matched. Now it does not
+        # match, and the user is asked again.
+        args_digest = digest(resolved_args)
+
+        # 5. Tool rules. Matched on resolved arguments so a rule keyed to a
+        #    path cannot be dodged by spelling the path differently.
+        tier, rule = self.config.tier_for_tool(request.tool, resolved_args)
 
         # 6/7. Dispatch on tier.
         if tier is Tier.NEVER:
@@ -258,7 +350,7 @@ class Broker:
             # read burst is greppable after the fact.
             record("granted", rule=rule, tier=tier.value)
             return self._issue(request, resolved_args, tier, rule, turn, path_facts,
-                               via="auto")
+                               expansions, via="auto")
 
         # CONFIRM.
         needs_fresh = turn.requires_fresh_approval(request.origin, args_tainted)
@@ -269,7 +361,7 @@ class Broker:
         if turn.find_approval(args_digest) is not None:
             record("granted", rule=rule, tier=tier.value, via="in_turn_approval")
             return self._issue(request, resolved_args, tier, rule, turn, path_facts,
-                               via="in_turn_approval")
+                               expansions, via="in_turn_approval")
 
         # 7b. Standing grant. THIS is where the trust boundary bites:
         #     StandingGrants.find returns None whenever fresh approval is
@@ -285,7 +377,7 @@ class Broker:
             record("granted", rule=rule, tier=tier.value, via="standing_grant",
                    standing=standing.describe())
             return self._issue(request, resolved_args, tier, rule, turn, path_facts,
-                               via="standing_grant")
+                               expansions, via="standing_grant")
 
         prompt = ApprovalPrompt(
             tool=request.tool,
@@ -364,6 +456,7 @@ class Broker:
         rule: str,
         turn: TurnContext,
         path_facts: dict[str, ResolvedPath],
+        expansions: dict[str, tuple[str, ...]],
         via: str = "",
     ) -> Grant:
         now = time.time()
@@ -377,9 +470,51 @@ class Broker:
             issued_at=now,
             expires_at=now + GRANT_TTL_SECONDS,
             path_facts=path_facts,
+            expansions=expansions,
             via=via,
             _mint=_MINT,
         )
+
+    def _expand(self, pattern: str, *, writes: bool, tool: str | None) -> tuple[str, ...]:
+        """Turn a glob into the concrete file set it names, now.
+
+        Anchored to the same base as a relative path argument, so a pattern's
+        meaning is a property of the policy rather than of whichever process
+        launched the server.
+
+        A match that fails any path check denies the **whole call**, rather
+        than being dropped from the set. Silently narrowing would mean the
+        user approves a list that the layer already knew was not the list the
+        assistant asked for, and a glob that happens to reach a credential
+        file is a glob aimed at one.
+        """
+        base = self._resolution_base()
+        raw = Path(pattern).expanduser()
+        if raw.is_absolute():
+            anchor, relative = Path(raw.anchor), raw.relative_to(raw.anchor)
+        elif base is None:
+            raise Denied(
+                f"cannot expand {pattern!r}: no root is declared to anchor it to",
+                rule="glob.unanchored",
+            )
+        else:
+            anchor, relative = base, raw
+
+        try:
+            matches = sorted(anchor.glob(str(relative)))
+        except (ValueError, OSError) as exc:
+            raise Denied(f"cannot expand {pattern!r}: {exc}", rule="glob.invalid") from None
+
+        out: list[str] = []
+        for match in matches:
+            verdict = self._check_path(str(match), writes=writes, tool=tool)
+            if verdict.denied:
+                raise Denied(
+                    f"{pattern!r} expands to {match}, which is refused: {verdict.reason}",
+                    rule=verdict.rule,
+                )
+            out.append(str(verdict.path))
+        return tuple(out)
 
     def _resolution_base(self) -> Path | None:
         """Where a relative path argument is anchored.
