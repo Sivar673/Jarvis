@@ -1407,6 +1407,84 @@ suite slowed to 141s and a geometry test fell over. That is an accident, not
 an assertion. It is a pure performance mutation and nothing tests performance,
 which is the same position the voice latency bench is in.
 
+## What breaks first in Phase 5, when the host moves and the phone lands
+
+Same exercise, same rule: a prediction is only worth something if you come
+back and check it. Phase 4 scored 4/4 on the Phase 3 list, with two of them
+understated and one wrong about the mechanism, so the useful output here is
+specific enough to be wrong.
+
+**1. Device identity has nothing behind it.** Step 3 made the device
+load-bearing — a standing grant is not spendable from another device — and
+`DeviceResolver` currently answers "the host" for every connection because the
+unix socket *implies* same machine. A phone arrives over a network transport
+where none of that holds: peer-uid authenticates nothing, `0600` on a socket
+file is not a thing, and there is no code anywhere in this repo that
+authenticates a device. The resolver is a seam with nothing on the other side
+of it. Whatever fills it is a per-device secret, which has to be durable,
+which reopens Phase 1's "no file, so nothing to steal off disk" — this time
+for a credential rather than for provenance, so the Step 0 answer (put a
+reference on disk and the truth in the chain) does not transfer.
+
+**This is the one I would build first**, because everything else in Phase 5 is
+downstream of it: a phone that cannot be identified cannot be scoped, and the
+grants model quietly degrades to "any client on the network is the laptop".
+
+**2. `TurnRegistry.get` raises for an unknown turn, and a phone reconnects.**
+Today a client that names a turn the service has swept gets a hard error, and
+that is correct: there is no protocol field through which a client can claim a
+turn is clean, which is the entire fix for the Phase 2 taint defect. A mobile
+client on a flaky link will hit this constantly, and the obvious fix — let the
+client re-establish a turn by id — is *precisely* the field that must not
+exist. I predict someone (me) writes `begin_turn(turn_id=...)` and calls it a
+reconnection affordance. The right answer is a resumption token the service
+issues and validates, which is more work and looks like the same thing.
+
+**3. Handles are connection-bound, and a reconnect drops them.**
+`drop_connection` revokes on disconnect, which is right — a stolen handle is
+useless to the thief because it is bound to the connection that asked. Over a
+mobile link this fires on every tunnel change, and the pressure will be to
+make handles survive reconnection. That trade is the whole value of the
+handle. Expect to feel it as "the phone client keeps losing permissions".
+
+**4. The echo guard, exactly as Phase 3 predicted.** That phase checked
+whether `time.monotonic()` was comparable across processes, found it was
+(21ms apart between a parent and a subprocess), and wrote down that it *would*
+break for a remote client, where the fix is passing audio timestamps as frame
+positions rather than clock readings. Phase 5's phone is that remote client.
+This one is already diagnosed and just needs doing.
+
+**5. Memory content goes over a wire.** The store is `0600`, `secret` in
+selfprotect, and unreadable by any tool — and `_rpc_memory_recall` will now
+send its contents to another building. Every argument in
+[The store](#the-store) is about local disclosure and none of it covers
+transport. Needs encryption that is not "the unix socket is local", and the
+audit log should record *which device read which key*, which it currently does
+not: `memory_recall` records the key and the count, not the reader.
+
+**6. Cross-device approval stops being an edge case.** Step 3 permits it and
+flags it, which is right while it is rare. When approving from your pocket is
+the normal path, `cross_device: true` on most records is not a signal any
+more, and the deferred question comes due: may a phone approve an action a
+laptop turn proposed, for a tool the phone would not have been allowed to
+initiate? That is a policy question and `policy.toml` has no way to express
+it.
+
+**7. The 350ms arming delay is measured on the wrong clock.** It starts when
+the *client* renders the prompt. Over a network the prompt arrives late and
+the delay runs late with it, so the window is still 350ms of client time but
+sits somewhere else in wall-clock. Not a security break — the property is
+"the button is inert briefly after it appears", which still holds — but the
+*reason* for it (a click already in flight) is a local-input argument that
+does not obviously survive a remote surface where taps arrive queued.
+
+**Least likely to break:** the provenance chain and the resolution rule. Both
+are content-addressed and transport-agnostic — a `memory_write` entry resolves
+the same way whoever is asking, and "no argument may resolve after the prompt
+is built" is a statement about ordering, not about locality. The kill switch
+is a file on the host, and a remote client cannot do anything without the
+host, so it keeps working for the same reason it always has.
+
 ## What breaks first in Phase 4, when the memory tier lands
 
 Same exercise as last phase, and the same rule: predictions are only worth

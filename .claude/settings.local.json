@@ -97,7 +97,8 @@
       "Bash(.venv/bin/python -m jarvis.bench_audit)",
       "Bash(.venv/bin/python -m pytest tests/test_audit.py -q --tb=short)",
       "Bash(.venv/bin/python -m pytest tests/test_audit.py -q --tb=line)",
-      "Bash(.venv/bin/python /private/tmp/claude-501/-Users-rithish-Jarvis/2ac06833-5084-44d3-9e9c-da656d1346d5/scratchpad/mutate4.py)"
+      "Bash(.venv/bin/python /private/tmp/claude-501/-Users-rithish-Jarvis/2ac06833-5084-44d3-9e9c-da656d1346d5/scratchpad/mutate4.py)",
+      "Bash(.venv/bin/python -m jarvis.cli audit --verify)"
     ]
   }
 }
