@@ -129,3 +129,68 @@ def test_deleted_line_is_detected(config):
 def test_log_is_owner_only(config):
     AuditLog(config.audit_path).write("authorize", tool="x")
     assert (config.audit_path.stat().st_mode & 0o077) == 0
+
+
+# -- the last-hash cache -------------------------------------------------
+#
+# `_last_hash` used to read the whole log on every write, making an append
+# cost O(N) and the log O(N²). Phase 4 measured it — 440µs per megabyte of
+# log, on every write — and cached it. The cache is guarded by the file's
+# size, so these tests are about the guard rather than about the speed.
+
+
+def test_a_foreign_append_invalidates_the_cache(tmp_path):
+    """Two writers on one file is not the architecture, and correctness must
+    not depend on that. A second `AuditLog` appending behind this one changes
+    the file size, the guard notices, and the full scan runs — so the chain
+    still links rather than forking."""
+    path = tmp_path / "audit.jsonl"
+    first, second = AuditLog(path), AuditLog(path)
+
+    first.write("one")
+    second.write("two")          # first's cache is now stale
+    first.write("three")
+
+    ok, line, message = first.verify()
+    assert ok, f"chain broke at line {line}: {message}"
+
+
+def test_the_cache_is_not_consulted_when_the_file_changed_underneath(tmp_path):
+    """The direct version: edit the file behind the writer's back and check
+    the next record chains from what is actually there."""
+    path = tmp_path / "audit.jsonl"
+    audit = AuditLog(path)
+    audit.write("one")
+    audit.write("two")
+
+    # Drop the last line, as a truncating editor would.
+    lines = path.read_text().splitlines()
+    path.write_text("\n".join(lines[:-1]) + "\n")
+
+    audit.write("three")
+    ok, line, message = audit.verify()
+    assert ok, f"chain broke at line {line}: {message}"
+
+
+def test_a_cold_writer_finds_the_existing_tail(tmp_path):
+    """A new process opening an existing log has no cache at all."""
+    path = tmp_path / "audit.jsonl"
+    first = AuditLog(path)
+    first.write("one")
+    first.write("two")
+
+    reopened = AuditLog(path)
+    reopened.write("three")
+    assert reopened.verify()[0]
+    assert len(reopened.tail(10)) == 3
+
+
+def test_the_cache_survives_a_verify(tmp_path):
+    """`verify` reads the whole file. It must not leave the writer thinking
+    something different about where the tail is."""
+    path = tmp_path / "audit.jsonl"
+    audit = AuditLog(path)
+    audit.write("one")
+    assert audit.verify()[0]
+    audit.write("two")
+    assert audit.verify()[0]

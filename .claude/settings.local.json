@@ -85,7 +85,19 @@
       "Bash(.venv/bin/python -m pytest tests/test_stdio_transport.py -q)",
       "Bash(.venv/bin/python -m pytest tests/test_events.py::test_a_resolution_for_a_different_action_does_not_stop_the_gate -q --tb=short)",
       "Bash(.venv/bin/python -m pytest tests/test_device_identity.py -q --tb=short)",
-      "Bash(.venv/bin/python /private/tmp/claude-501/-Users-rithish-Jarvis/2ac06833-5084-44d3-9e9c-da656d1346d5/scratchpad/mutate3.py)"
+      "Bash(.venv/bin/python /private/tmp/claude-501/-Users-rithish-Jarvis/2ac06833-5084-44d3-9e9c-da656d1346d5/scratchpad/mutate3.py)",
+      "Read(//Users/rithish/.cache/**)",
+      "Read(//Users/rithish/Library/Caches/**)",
+      "Bash(timeout 8 curl -sI https://registry.npmjs.org)",
+      "Bash(\"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\" --version)",
+      "Bash(\"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome\" --headless --disable-gpu --dump-dom /private/tmp/claude-501/-Users-rithish-Jarvis/2ac06833-5084-44d3-9e9c-da656d1346d5/scratchpad/t.html)",
+      "Bash(.venv/bin/python -m pytest tests/test_overlay_geometry.py -q --tb=short)",
+      "Bash(.venv/bin/python -m pytest tests/test_overlay_geometry.py -q --tb=line)",
+      "Bash(.venv/bin/python -m pytest tests/test_display.py -q --tb=short)",
+      "Bash(.venv/bin/python -m jarvis.bench_audit)",
+      "Bash(.venv/bin/python -m pytest tests/test_audit.py -q --tb=short)",
+      "Bash(.venv/bin/python -m pytest tests/test_audit.py -q --tb=line)",
+      "Bash(.venv/bin/python /private/tmp/claude-501/-Users-rithish-Jarvis/2ac06833-5084-44d3-9e9c-da656d1346d5/scratchpad/mutate4.py)"
     ]
   }
 }

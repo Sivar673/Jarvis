@@ -32,25 +32,58 @@ body {
 
 .arg { display: flex; gap: 8px; font-size: 12px; margin-top: 2px; }
 .arg-key { color: #8a8a94; min-width: 72px; }
-/* Arguments are attacker-influenced text. Wrap and clamp them so a long or
-   newline-stuffed value cannot push the buttons off screen — a dialog whose
-   Approve button has been shoved out of view is its own kind of attack. */
-.arg-value { color: #e8e8ea; word-break: break-all; white-space: pre-wrap;
-             max-height: 5.6em; overflow: hidden; }
+/* Arguments are attacker-influenced text, in three separate ways.
 
+   Long           one value must not push the buttons off screen. Clamped.
+   Numerous       *many* values must not either — the clamp above bounds each
+                  value and says nothing about the total, which is how fifty
+                  arguments put the Approve button 348px below the fold.
+                  Bounded by `.approval-scroll`, not here.
+   Reordering     display.js makes the explicit bidi controls visible, so an
+                  override never reaches layout at all. The isolation here is
+                  belt-and-braces for implicit RTL runs, which are legitimate
+                  content and deliberately not escaped.
+
+                  Mutation was blunt about how much it buys: deleting
+                  `unicode-bidi: isolate` leaves the suite green, because
+                  `.arg` is a flex row and flex items are laid out
+                  independently — a value cannot reach its label whatever it
+                  contains. It stays for the layout change that makes `.arg`
+                  something other than a flex row, and a test asserts that it
+                  still *is* one so that change cannot pass unnoticed. */
+.arg-value { color: #e8e8ea; word-break: break-all; white-space: pre-wrap;
+             max-height: 5.6em; overflow: hidden;
+             unicode-bidi: isolate; direction: ltr; }
+
+/* Column, so the scroll region can take the leftover space and the buttons
+   keep theirs.
+
+   `min-height: 0` on the scroll region is redundant *as written* and a
+   mutation said so: the automatic minimum size does not apply to a scroll
+   container, and `.approval-scroll` is one. It is kept for the same reason as
+   the isolation above — it becomes load-bearing the moment someone changes
+   `overflow-y` to `visible`, which is exactly the kind of edit that looks
+   harmless. The one on `.approval-card` is not redundant; the card is a flex
+   item of nothing, but it is also a flex *container* whose height is capped. */
 .approval-card { margin-top: 12px; padding: 12px; border-radius: 10px;
                  background: rgba(216, 166, 87, 0.10);
-                 border: 1px solid rgba(216, 166, 87, 0.35); }
+                 border: 1px solid rgba(216, 166, 87, 0.35);
+                 display: flex; flex-direction: column;
+                 max-height: 70vh; min-height: 0; }
+.approval-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
 .approval-title { font-weight: 600; margin-bottom: 6px; }
 .approval-tool { font-family: ui-monospace, SFMono-Regular, monospace;
                  font-size: 12px; color: #d8a657; }
 .approval-args { margin-top: 8px; }
 .approval-reason { margin-top: 8px; font-size: 12px; color: #b0b0ba; }
 .approval-taint { margin-top: 8px; padding: 8px; border-radius: 6px;
-                  background: rgba(204, 102, 102, 0.12); font-size: 12px; }
+                  background: rgba(204, 102, 102, 0.12); font-size: 12px;
+                  flex: 0 0 auto; }
 .taint-head { color: #e0a0a0; }
-.taint-source { color: #b0b0ba; word-break: break-all; }
-.approval-buttons { margin-top: 10px; display: flex; gap: 8px; }
+.taint-source { color: #b0b0ba; word-break: break-all;
+                unicode-bidi: isolate; direction: ltr; }
+.approval-buttons { margin-top: 10px; display: flex; gap: 8px;
+                    flex: 0 0 auto; }
 button { font: inherit; padding: 6px 14px; border-radius: 6px; cursor: pointer;
          border: 1px solid rgba(255, 255, 255, 0.15); color: #e8e8ea;
          background: rgba(255, 255, 255, 0.06); }

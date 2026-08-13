@@ -74,6 +74,11 @@ def _redact(args: dict[str, Any]) -> dict[str, Any]:
 class AuditLog:
     def __init__(self, path: Path):
         self.path = path
+        self._cached_hash: str | None = None
+        self._cached_size: int | None = None
+        """The last hash this instance wrote, and the file size it left
+        behind. Both, because the size is what makes the cache safe: see
+        `_last_hash`."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if not self.path.exists():
             # 0600 from the moment it exists; never widen it later.
@@ -81,6 +86,30 @@ class AuditLog:
             os.close(fd)
 
     def _last_hash(self) -> str:
+        """The hash to chain from, cached against the file's size.
+
+        This used to read the whole log on every write, which made appending
+        record N cost O(N) and the log as a whole cost O(N²). Phase 3
+        predicted it would matter at memory-write rates and did not measure
+        it; Phase 4 measured it, and the answer was **440µs per megabyte of
+        log, on every single write** — 21ms per write against a 48MB log,
+        with a memory-heavy turn issuing around 57 of them. See
+        `bench_audit.py` and the README.
+
+        The cache is guarded by the file's size rather than trusted. If
+        anything else has appended — a second process, a human with an editor
+        — the size will not be what this instance last left, and the full scan
+        runs. So the fast path is an `fstat`, and correctness does not depend
+        on this being the only writer. It costs one `stat` per write to keep a
+        property the architecture already claims but should not have to.
+        """
+        try:
+            size = self.path.stat().st_size
+        except FileNotFoundError:
+            return GENESIS
+        if self._cached_hash is not None and self._cached_size == size:
+            return self._cached_hash
+
         last = None
         try:
             with self.path.open("rb") as handle:
@@ -90,11 +119,14 @@ class AuditLog:
         except FileNotFoundError:
             return GENESIS
         if last is None:
-            return GENESIS
-        try:
-            return json.loads(last)["hash"]
-        except (json.JSONDecodeError, KeyError):
-            return GENESIS
+            value = GENESIS
+        else:
+            try:
+                value = json.loads(last)["hash"]
+            except (json.JSONDecodeError, KeyError):
+                value = GENESIS
+        self._cached_hash, self._cached_size = value, size
+        return value
 
     def write(self, event: str, **fields: Any) -> dict[str, Any]:
         """Append one record and return it. Never raises on serialization."""
@@ -115,6 +147,12 @@ class AuditLog:
         try:
             os.write(fd, line.encode())
             os.fsync(fd)
+            # Taken from the descriptor we just wrote through, so the size
+            # recorded is the size this write produced even if another writer
+            # appends immediately afterwards — in which case the next call
+            # sees a mismatch and rescans, which is the intended behaviour.
+            self._cached_size = os.fstat(fd).st_size
+            self._cached_hash = record["hash"]
         finally:
             os.close(fd)
         return record

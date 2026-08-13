@@ -49,11 +49,16 @@ const ARM_DELAY_MS = 350;
 
 // -- rendering helpers ---------------------------------------------------
 
-/** Build an element with text content. Never parses markup. */
+/** Build an element with text content. Never parses markup.
+ *
+ * Every string that came off an event goes through `visibleText` on the way
+ * in, so a non-printing character cannot occupy a slot it does not appear to
+ * occupy. See display.js — and note this is the *only* place text enters the
+ * DOM, so applying it here is what makes "always" true. */
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
-  if (text !== undefined && text !== null) node.textContent = String(text);
+  if (text !== undefined && text !== null) node.textContent = visibleText(text);
   return node;
 }
 
@@ -61,14 +66,24 @@ function clear(node) {
   while (node.firstChild) node.removeChild(node.firstChild);
 }
 
-/** Render tool arguments as a definition list of plain text. */
+/** Render tool arguments as a definition list of plain text.
+ *
+ * Nothing is hidden. Everything the broker sent is in the DOM and reachable —
+ * a dialog that silently drops arguments is a dialog you cannot trust, and
+ * "and 45 more" would mean approving things the user was never shown. The
+ * bounding is done by making the region *scrollable* (see style.css), which
+ * keeps every value reachable while keeping the buttons and the taint warning
+ * on screen regardless of how many there are. */
 function renderArgs(container, args) {
   clear(container);
   for (const [key, value] of Object.entries(args || {})) {
     const row = el("div", "arg");
     row.appendChild(el("span", "arg-key", key));
-    // The value is model-influenced. textContent is what keeps it a value.
-    row.appendChild(el("span", "arg-value", value));
+    // The value is model-influenced. textContent is what keeps it a value;
+    // `dir` and the isolation in style.css are what keep it in its slot.
+    const shown = el("span", "arg-value", value);
+    shown.setAttribute("dir", "ltr");
+    row.appendChild(shown);
     container.appendChild(row);
   }
 }
@@ -133,25 +148,43 @@ const handlers = {
     card.appendChild(el("div", "approval-title", "Approve this action?"));
     card.appendChild(el("div", "approval-tool", prompt.tool));
 
-    const args = el("div", "approval-args");
-    renderArgs(args, prompt.args);
-    card.appendChild(args);
-
-    card.appendChild(el("div", "approval-reason", prompt.reason));
-
+    // The taint warning goes *above* the arguments, and outside the scroll
+    // region. It used to be last, after the arguments and the reason, which
+    // meant the number of arguments decided whether it was on screen — and
+    // the number of arguments is attacker-influenced. "A web page may be why
+    // you are being asked this" is the one line that must never need
+    // scrolling to reach.
     if (prompt.taint && prompt.taint.length) {
       const warn = el("div", "approval-taint");
       warn.appendChild(
         el("div", "taint-head",
            "This turn processed content the assistant did not author."),
       );
-      for (const source of prompt.taint) {
+      // Capped, matching ApprovalPrompt.render in Python. Uncapped, sixty
+      // ingested sources pushed the Approve button off screen — measured, not
+      // supposed; see tests/test_overlay_geometry.py.
+      for (const source of prompt.taint.slice(0, MAX_TAINT_SOURCES)) {
         warn.appendChild(
           el("div", "taint-source", `${source.channel}: ${source.locator}`),
         );
       }
+      if (prompt.taint.length > MAX_TAINT_SOURCES) {
+        warn.appendChild(
+          el("div", "taint-source",
+             `… and ${prompt.taint.length - MAX_TAINT_SOURCES} more`),
+        );
+      }
       card.appendChild(warn);
     }
+
+    // Everything the broker sent, scrollable rather than clipped. The card
+    // stops growing; the content stays reachable.
+    const scroll = el("div", "approval-scroll");
+    const args = el("div", "approval-args");
+    renderArgs(args, prompt.args);
+    scroll.appendChild(args);
+    scroll.appendChild(el("div", "approval-reason", prompt.reason));
+    card.appendChild(scroll);
 
     const buttons = el("div", "approval-buttons");
     const yes = el("button", "approve disarmed", "Approve");

@@ -1209,6 +1209,204 @@ device-less turn and the early gate can never be the deciding branch. It is
 the third such gate in `find` and it joins the other two in
 [residual gaps](#residual-gaps) rather than being counted as evidence.
 
+## What the overlay actually renders
+
+Two carried-forward gaps, both about *display*, and memory is what made the
+second one reachable without a live hostile page: a bidi override stored in
+turn 1 is a bidi override rendered every time the record is recalled, forever.
+
+### The clamp was a claim, not a test
+
+The CSS said this:
+
+> Arguments are attacker-influenced text. Wrap and clamp them so a long or
+> newline-stuffed value cannot push the buttons off screen — a dialog whose
+> Approve button has been shoved out of view is its own kind of attack.
+
+Nothing tested it, and it was **half true**. `max-height` on `.arg-value`
+bounds each value and says nothing about the total. Measured in headless
+Chrome against the real `app.js` and `style.css`, at a 420×900 viewport:
+
+| Prompt | Card height | Approve button |
+|---|---|---|
+| one 4000-character value | 212px | visible |
+| one 2000-character unbroken token | 212px | visible |
+| 500 newlines | 212px | visible |
+| **50 arguments** | **1112px** | **348px below the fold** |
+| **60 taint sources** | **1247px** | **483px below the fold** |
+
+The taint-source case is the worse one, and it is a bug the *Python* renderer
+did not have: `ApprovalPrompt.render` caps the list at five, and the
+JavaScript had no cap at all. Both numbers are attacker-influenced — the
+number of arguments in a proposed call, and the number of pages ingested in a
+turn.
+
+And the warning is worse than the buttons. It rendered *after* the arguments,
+so the number of arguments decided whether "a web page may be why you are
+being asked this" was on screen. A prompt whose top looks ordinary while the
+warning sits below the fold is worse than a prompt with no warning at all.
+
+Fixed by making the card a bounded flex column: warning and buttons pinned,
+arguments in a scroll region. **Nothing is hidden to achieve it** — the digest
+binds all fifty arguments, so a dialog that dropped some would be asking the
+user to approve values they were never shown. Every row stays in the DOM and
+[a test asserts it](tests/test_overlay_geometry.py). Taint sources are the one
+exception, capped at five plus a count, matching the Python renderer.
+
+### Measuring pixels without a browser dependency
+
+`--dump-dom` returns the DOM after scripts have run, so the harness measures
+with `getBoundingClientRect()` in the page and writes the numbers into a
+`<pre>` that the dump carries back. No CDP, no driver dependency, no browser
+download. The harness is generated from the *real* overlay sources at test
+time rather than being a copy, because a geometry test measuring a stale copy
+of the CSS is worse than no test.
+
+What it cannot tell you: Chrome is not WebKit, and Tauri renders in WKWebView.
+Flexbox and `overflow` are not where those differ, but this measures a close
+relative of the shipping engine. Stated because that is exactly the gap the
+non-activating-panel test fell into.
+
+### Bidi and non-printing characters
+
+Two failure modes, one answer. **Reordering**: U+202E and relatives reverse
+visual order without changing a byte. **Disappearing**: zero-width characters
+and C0 controls occupy no space, or rewrite a terminal line — `\r` in a value
+returns the cursor to column zero, so a value can overwrite the lines printed
+above it and forge an entire prompt.
+
+[`display.py`](src/jarvis/display.py) and
+[`display.js`](overlay/src/display.js) replace every non-printing character
+with `<U+XXXX>`. Verbose, exact, ASCII, greppable — and identical in both
+languages, which is the point: [a test](tests/test_display.py) runs both over
+one corpus **and over every code point below U+10000** and asserts they agree.
+Two renderers that disagree about what a value looks like is two different
+prompts for one approval.
+
+Newlines are escaped too, which costs readability on a multi-line body. It is
+worth it: without it, a value of `x\n  tier:   auto` adds a row to the CLI
+prompt that reads exactly like one the broker wrote.
+
+**Legitimate right-to-left text is not escaped.** Hebrew and Arabic reorder
+implicitly with no control character involved; escaping them would make the
+layer unusable for anyone writing in those scripts and buy nothing. That
+reordering is confined by isolation on the element instead.
+
+**Zero-width joiners are escaped, and that has a real cost.** U+200D is
+load-bearing in emoji sequences, in Persian, and in Indic conjuncts, so
+`👩‍💻` renders as two glyphs and a token and Persian text is shaped wrongly
+in a prompt. Escaped anyway, because the property being defended is invisible
+characters that change what a value is, and a joiner is exactly that. The line
+is drawn at zero visual footprint — which means confusables that *do* occupy a
+glyph, Cyrillic `а` for Latin `a`, are not handled at all. See
+[residual gaps](#residual-gaps).
+
+### Mutation results
+
+20 mutations, 16 killed on the first pass. The four survivors are the
+interesting part, because **three of them were my own comments being wrong**.
+
+| Mutation | Killed |
+|---|---|
+| `ApprovalPrompt.render` does not escape | 5 |
+| Legitimate RTL is escaped too | 5 |
+| The card is not bounded | 2 |
+| The scroll region is not scrollable | 2 |
+| The taint list is uncapped in the overlay | 2 |
+| The JS range boundary is exclusive | 2 |
+| The last-hash cache is not size-guarded | 2 |
+| Bidi / C0 / zero-width not escaped | 1–2 each |
+| `PromptWire.render` does not escape | 1 |
+| The taint locator is not escaped | 1 |
+| The wire renderer does not cap the taint list | 1 |
+| `clamp` runs before `escape` | 1 |
+| Arguments are dropped rather than scrolled | 1 |
+| The overlay does not escape into the DOM | **0 → fixed, now 1** |
+| Values are not bidi-isolated | **0 — comment was wrong** |
+| `min-height: 0` dropped from the scroll region | **0 — comment was wrong** |
+| JS iterates by UTF-16 unit | **0 — comment was wrong** |
+
+**The overlay not escaping into the DOM** was a genuine test gap: the geometry
+tests measure boxes, not text. Now covered by reading `textContent` back out
+of the rendered dialog.
+
+**Values are not bidi-isolated** survived because `.arg` is a flex row, and
+flex items are laid out independently — a value cannot reach its label
+whatever it contains. My test measured the key's box moving, which this layout
+prevents regardless. The isolation is belt-and-braces for a future layout
+change; the test now asserts `.arg` is still `display: flex`, so that change
+cannot pass unnoticed.
+
+**`min-height: 0`** on the scroll region is redundant as written: the
+automatic minimum size does not apply to a scroll container, and that element
+is one. Kept, with the comment corrected to say it becomes load-bearing only
+if `overflow-y` changes.
+
+**UTF-16 iteration** is *equivalent*, not merely untested. Splitting a
+surrogate pair yields two lone surrogates, neither in an escape range, and
+concatenating them reproduces the original — so both implementations agree
+either way. My comment claimed they would "disagree on every emoji". They
+would not. `for…of` stays because the equivalence is an accident of the
+current escape set: add U+D800–U+DFFF to it and index iteration diverges
+immediately.
+
+## Measuring the audit lock, which Phase 3 guessed at
+
+The Phase 3 prediction, quoted so it can be scored:
+
+> **The audit chain's single writer becomes a bottleneck, not a race.** […]
+> This one is a performance prediction and I have not measured it, which is
+> precisely the kind of claim Phase 2 taught me to distrust.
+
+Correct — and the mechanism was not the lock. `AuditLog._last_hash` opened the
+log and iterated to the final line on **every write**, so appending record N
+cost O(N) and the log as a whole cost O(N²). The lock made that serial, which
+is how it looked like a lock problem.
+
+`python -m jarvis.bench_audit`, on this laptop:
+
+| Log size | Write, before | Write, after |
+|---|---|---|
+| 1 MB | 483µs | 56µs |
+| 4 MB | 1686µs | 61µs |
+| 16 MB | 6633µs | 88µs |
+| 48 MB | **21230µs** | **163µs** (p50 45µs) |
+
+Roughly 440µs per megabyte of log, on every single write. `fsync` was 25% of a
+small write and the rest was the read.
+
+Whether that mattered depended on a number I had not counted either: a
+memory-heavy turn — four tool results ingested, three durable writes, ten
+tainted recalls — issues about 57 audit writes and adds **8.75 KB** to the
+log. At a hundred such turns a day that is 26 MB after a month, so ~11ms per
+write, so **~630ms of audit per turn** — the entire speech-to-text budget,
+spent finding the end of a file.
+
+Under contention, 8 threads through the single lock:
+
+| | before | after |
+|---|---|---|
+| p50 | 249µs | 51µs |
+| p99 | **57.0ms** | 215µs |
+| throughput | 3,876 writes/s | 16,896 writes/s |
+
+The fix is a cached last hash **guarded by the file's size**, not trusted. If
+anything else appended — a second process, a human with an editor — the size
+is not what this instance left and the full scan runs. The fast path costs one
+`fstat`. Correctness does not depend on there being a single writer, which
+matters because the architecture claims that and should not have to rely on
+it: [a test](tests/test_audit.py) runs two `AuditLog` objects on one file and
+verifies the chain still links. Deleting the size guard breaks it.
+
+Read-side resolution needed nothing: `ChainIndex` tails the file, so a lookup
+against a 5000-entry log is 4.6µs at p50 with exactly one refresh.
+
+One honest note on the mutation table above: "the cache is never populated
+after a write" was recorded as killed, but it was killed by a *timeout* — the
+suite slowed to 141s and a geometry test fell over. That is an accident, not
+an assertion. It is a pure performance mutation and nothing tests performance,
+which is the same position the voice latency bench is in.
+
 ## What breaks first in Phase 4, when the memory tier lands
 
 Same exercise as last phase, and the same rule: predictions are only worth
@@ -1254,6 +1452,12 @@ prompt is built, or the argument-binding guarantee is void.
 protects the policy, the audit log, the queue and the source. A memory store
 is writable state that steers future behaviour — closer to policy than to
 data — and an `fs.write` into it is currently an ordinary in-root write.
+
+> **Prediction 4 resolved in Phase 4 Step 4** — see
+> [Measuring the audit lock](#measuring-the-audit-lock-which-phase-3-guessed-at).
+> Correct that it became a bottleneck; wrong about where. It was not the lock,
+> it was `_last_hash` re-reading the whole file on every write. Measured
+> first, then fixed: 21ms → 163µs against a 48MB log.
 
 **4. The audit chain's single writer becomes a bottleneck, not a race.** Every
 memory write presumably wants an audit record, and they all serialize through
@@ -1354,6 +1558,39 @@ read-only tool (`fs.grep`, say) without adding it to `READ_ONLY_TOOLS` makes
 it fail on protected paths. Fail-closed, but surprising. It is a source edit
 on purpose — `selfprotect.py` is itself a protected path, so widening the
 allowlist takes a human at a keyboard.
+
+**Confusable characters are not handled.** `display.py` escapes anything with
+zero visual footprint. It does nothing about Cyrillic `а` for Latin `a`, or
+any of the other homoglyphs — those occupy a glyph, so the line drawn there
+does not catch them. A recipient address in an approval prompt can therefore
+read as one domain and be another. The fix is a Unicode TR39 skeleton
+comparison against the strings the user has approved before, which is real
+work and is not here.
+
+**Escaping zero-width joiners breaks legitimate text.** Emoji sequences render
+as separate glyphs with a token between them, and Persian and Indic text is
+shaped wrongly, in approval prompts specifically. A deliberate trade — the
+joiner is invisible and can change what a value is — but it is a real cost to
+real users and it is not free.
+
+**The overlay geometry tests measure Chrome, not WKWebView.** Tauri ships
+WebKit on macOS. Flexbox and `overflow` are not where the two engines differ,
+but the shipping engine is not the one under test, and that is the same
+category of gap as the non-activating-panel test that passed while the
+behaviour was broken.
+
+**Nothing tests performance.** The audit-write cost is now measured by
+`jarvis.bench_audit`, which is a tool you run, not a test that guards — the
+same position the voice latency bench has been in since Phase 2. A regression
+that reintroduces the O(N) read would be caught by nothing, and a mutation
+that removed the cache was "caught" only because the suite got slow enough to
+trip a timeout.
+
+**The audit log grows without bound and nothing rotates it.** A memory-heavy
+turn adds 8.75 KB. The cached last hash makes the *write* cost flat, but
+`verify()` is still O(N) over the whole file and the disk usage is monotonic.
+Segmenting the chain — sealing a file and starting a new one that references
+its head — is the answer and is not implemented.
 
 **`deny_content` is evadable and is not a control.** Rewording defeats it. It
 is in `policy.toml` because refusing the obvious cases is worth doing, and

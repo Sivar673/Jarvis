@@ -41,6 +41,8 @@ from __future__ import annotations
 import json
 import re
 import secrets
+
+from jarvis.display import MAX_TAINT_SOURCES, shown
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -125,19 +127,23 @@ class PromptWire:
     taint: list[TaintWire] = field(default_factory=list)
 
     def render(self) -> str:
-        lines = [f"Approve {self.tool}?", f"  tier:   {self.tier}",
+        """Same escaping as `ApprovalPrompt.render`, and for the same reason.
+
+        This is the copy the voice gate speaks and the CLI prints on the far
+        side of the socket. Two renderers that disagree about what a value
+        looks like is two different prompts for one approval."""
+        lines = [f"Approve {shown(self.tool)}?", f"  tier:   {self.tier}",
                  f"  origin: {self.origin}"]
         for key, value in self.args.items():
-            shown = str(value)
-            if len(shown) > 200:
-                shown = shown[:200] + "…"
-            lines.append(f"  {key}: {shown}")
+            lines.append(f"  {shown(str(key), 64)}: {shown(str(value))}")
         if self.taint:
             lines.append("")
             lines.append("  ⚠ This turn processed content the assistant did not author.")
             lines.append("    That content may be why this action is being proposed:")
-            for source in self.taint[:5]:
-                lines.append(f"      - {source.describe()} ({source.digest})")
+            for source in self.taint[:MAX_TAINT_SOURCES]:
+                lines.append(f"      - {shown(source.describe())} ({source.digest})")
+            if len(self.taint) > MAX_TAINT_SOURCES:
+                lines.append(f"      … and {len(self.taint) - MAX_TAINT_SOURCES} more")
         return "\n".join(lines)
 
     def to_wire(self) -> dict[str, Any]:

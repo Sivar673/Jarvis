@@ -18,6 +18,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from jarvis.display import MAX_TAINT_SOURCES, shown
 from jarvis.provenance import Approval, TaintSource
 from jarvis.tiers import Origin, Tier
 
@@ -46,24 +47,29 @@ class ApprovalPrompt:
         return f"{self.tool} requires approval ({self.reason})"
 
     def render(self) -> str:
+        """The prompt as text. Every model-influenced string is escaped first.
+
+        A terminal has no bidi isolation and no clipping, so `display.shown`
+        is the whole defence here: without it a value containing `\\r` can
+        overwrite the lines already printed and forge a different prompt, and
+        a value containing `\\n` can add a row that reads like one the broker
+        wrote. See display.py.
+        """
         lines = [
-            f"Approve {self.tool}?",
+            f"Approve {shown(self.tool)}?",
             f"  tier:   {self.tier.value}",
             f"  origin: {self.origin.value}",
         ]
         for key, value in self.args.items():
-            shown = str(value)
-            if len(shown) > 200:
-                shown = shown[:200] + "…"
-            lines.append(f"  {key}: {shown}")
+            lines.append(f"  {shown(str(key), 64)}: {shown(str(value))}")
         if self.taint:
             lines.append("")
             lines.append("  ⚠ This turn processed content the assistant did not author.")
             lines.append("    That content may be why this action is being proposed:")
-            for source in self.taint[:5]:
-                lines.append(f"      - {source.describe()} ({source.digest})")
-            if len(self.taint) > 5:
-                lines.append(f"      … and {len(self.taint) - 5} more")
+            for source in self.taint[:MAX_TAINT_SOURCES]:
+                lines.append(f"      - {shown(source.describe())} ({source.digest})")
+            if len(self.taint) > MAX_TAINT_SOURCES:
+                lines.append(f"      … and {len(self.taint) - MAX_TAINT_SOURCES} more")
         return "\n".join(lines)
 
 
