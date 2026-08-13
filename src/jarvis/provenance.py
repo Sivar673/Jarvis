@@ -50,6 +50,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable
 
+from jarvis.device import UNKNOWN, Device
 from jarvis.resolution import digest_args
 from jarvis.tiers import Origin
 
@@ -156,6 +157,13 @@ class TurnContext:
     belongs to a different session — or to none, because the process outlived
     the session that issued them — cannot see them. `StandingGrants.attach`
     stamps this on the first attended turn it sees. See standing.py."""
+
+    device: Device = UNKNOWN
+    """Which machine this turn is happening at.
+
+    Derived from the transport by the service, never asserted by a client —
+    see device.py. `UNKNOWN` for an in-process `TurnContext` nobody told,
+    which holds no standing grants."""
 
     taint: list[TaintSource] = field(default_factory=list)
     recorder: IngestRecorder | None = field(default=None, repr=False)

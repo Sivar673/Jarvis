@@ -1120,6 +1120,95 @@ declared root — which also makes the self-protection tests mean something,
 since a store outside the roots would be denied by containment and the secret
 check would never be the reason.
 
+## Device identity
+
+The audit log has recorded the approving *channel* since Phase 3 — voice, or
+overlay, or CLI — because "was this a spoken token or a click?" is the first
+question anyone asks after an incident. With one machine that was the whole
+question. Phase 5 adds a phone client and it stops being: "the overlay
+approved it" will no longer say whether the person was at the desk or in
+another building.
+
+So the field widens to **(channel, device)** now, while there is one device
+and the migration is free. Later means a log where old records have no device
+and new ones do, and a standing-grant model tightened retroactively against
+grants already in flight.
+
+### The device comes from the transport, not from the client
+
+A client does not get to say which device it is. Everything on this machine
+runs as one uid, so a claimed device id would be worth what a claimed tier is
+worth — nothing, and worse than nothing, because it would look authoritative
+in the log.
+
+What the broker can observe is *how* a connection arrived. Today that is the
+unix socket, which means same machine, peer uid checked, so: the host.
+`DeviceResolver` is the seam — Phase 5 adds a resolver for a transport that
+authenticates a paired device, rather than adding a protocol field, and the
+difference matters because a field is something a client fills in. The
+resolver is consulted **once per connection**, so a device cannot change under
+a live session and silently move which grants apply.
+
+`_rpc_hello` returns the device. The client is told what it is; there is no
+parameter it could have set. [A test](tests/test_device_identity.py) sends
+every device-shaped parameter it can think of and asserts none of them are
+read.
+
+### Standing grants are device-scoped
+
+A standing grant is the user saying "stop asking me about this while I am
+sitting here". The premise is presence, and presence is a property of a place.
+A grant made at the desk does not follow you out of the building — you
+re-grant from wherever you now are, having seen the scope again.
+
+Mechanically this rides on the check that already existed rather than adding
+one beside it. **Session identity is now the pair**: `attach` stamps a turn
+with `session@device`, so two devices in one session hold two different
+memberships and a phone turn fails the membership comparison that a
+foreign-session turn already failed. There is a second, per-grant device
+comparison in the loop, which is belt to those braces — a session spanning
+devices is a plausible future edit, and the grant is the thing that must stay
+device-scoped whatever the session does.
+
+A grant cannot be issued to an unknown device, and an unknown device holds
+none, so the failure mode of "nobody wired the device through" is losing
+standing grants rather than silently sharing them. The cost is a prompt, not
+the action: the phone can still do everything, it just gets asked.
+
+### Cross-device approval is permitted and flagged
+
+Approving from your pocket is the point of a phone client, so an approval
+answered from a device other than the one the turn is running on is not
+refused. It is recorded as `cross_device: true` — a field rather than
+something to infer by joining two records on a turn id, because it is the
+first thing anyone would grep for.
+
+### Mutation results
+
+| Mutation | Killed |
+|---|---|
+| Grants are not device-scoped in the `find` loop | 4 |
+| The approval does not record a device | 3 |
+| Session membership drops the device dimension | 2 |
+| `add()` ignores the caller's device | 2 |
+| The standing-grant RPC uses the session device | 2 |
+| `begin_turn` does not stamp the device | 2 |
+| The device is re-resolved on every call | 2 |
+| An empty device id counts as known | 2 |
+| A grant may be issued to an unknown device | 1 |
+| `hello` echoes a client-supplied device | 1 |
+| Cross-device approval is not flagged | 1 |
+| `approve` ignores the device argument | 1 |
+| The host device is just the hostname | 1 |
+| `from_wire` trusts an empty id | 1 |
+| An unknown device may still hold grants | **0 — survived** |
+
+The survivor is subsumed, not wrong: `add` refuses to issue a grant to an
+unknown device, so the per-grant comparison already skips everything for a
+device-less turn and the early gate can never be the deciding branch. It is
+the third such gate in `find` and it joins the other two in
+[residual gaps](#residual-gaps) rather than being counted as evidence.
+
 ## What breaks first in Phase 4, when the memory tier lands
 
 Same exercise as last phase, and the same rule: predictions are only worth
@@ -1249,13 +1338,16 @@ inside declared roots and every path that could carry the result outward is
 confirm-tier — but if you later add an auto-tier tool with any outbound
 capability, that argument breaks. Don't.
 
-**Two gates in `StandingGrants.find` are untested because they are
-unreachable.** `if not self._attended` and `if not turn.user_present` are both
-subsumed: `_detach` clears the grant list, so a detached session has nothing
-to return; and `requires_fresh_approval` is False only when `user_present` is
-True. Deleting both leaves the suite green — verified by mutation, not
-assumed. They stay as belt-and-braces against a plausible future edit, but
-they are not evidence and are not counted as such.
+**Three gates in `StandingGrants.find` are untested because they are
+unreachable.** `if not self._attended`, `if not turn.user_present` and — added
+in Phase 4 Step 3 — `if not turn.device.known` are all subsumed: `_detach`
+clears the grant list, so a detached session has nothing to return;
+`requires_fresh_approval` is False only when `user_present` is True; and `add`
+refuses to issue a grant to an unknown device, so the per-grant device
+comparison already skips everything for a device-less turn. Deleting any of
+them leaves the suite green — verified by mutation, not assumed. They stay as
+belt-and-braces against a plausible future edit, but they are not evidence and
+are not counted as such.
 
 **Self-protection depends on a hardcoded read allowlist.** Adding a legitimate
 read-only tool (`fs.grep`, say) without adding it to `READ_ONLY_TOOLS` makes

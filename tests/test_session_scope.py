@@ -21,6 +21,7 @@ import pytest
 
 from jarvis.broker import ToolRequest
 from jarvis.errors import ApprovalRequired, Denied
+from jarvis.device import host
 from jarvis.provenance import TurnContext
 from jarvis.standing import ATTENTION_IDLE_SECONDS, StandingGrants
 from jarvis.tiers import Origin
@@ -43,7 +44,7 @@ def write(path, origin=Origin.USER_DIRECTED, **kw):
 
 
 def attended():
-    return TurnContext(user_present=True)
+    return TurnContext(user_present=True, device=host())
 
 
 # -- the required property -----------------------------------------------
@@ -58,7 +59,7 @@ def test_a_grant_issued_while_attended_is_invisible_to_an_unattended_turn(
     assert granted.authorize(write(target), turn).tier.value == "confirm"
     assert granted.standing.active(), "grant is live in the attended session"
 
-    unattended = TurnContext(user_present=False)
+    unattended = TurnContext(user_present=False, device=host())
     with pytest.raises(ApprovalRequired):
         granted.authorize(write(target, origin=Origin.USER_DIRECTED), unattended)
 
@@ -80,7 +81,7 @@ def test_the_unattended_turn_destroys_the_grant_rather_than_hiding_it(
     assert granted.authorize(write(target), turn).tier.value == "confirm"
 
     with pytest.raises(ApprovalRequired):
-        granted.authorize(write(target), TurnContext(user_present=False))
+        granted.authorize(write(target), TurnContext(user_present=False, device=host()))
 
     assert granted.standing.active() == []
     assert not granted.standing.attended
@@ -93,7 +94,7 @@ def test_the_unattended_turn_destroys_the_grant_rather_than_hiding_it(
 
 
 def test_detaching_is_a_one_way_latch(granted, workspace):
-    granted.standing.attach(TurnContext(user_present=False))
+    granted.standing.attach(TurnContext(user_present=False, device=host()))
     assert not granted.standing.attended
     for _ in range(3):
         granted.standing.attach(attended())
@@ -104,7 +105,7 @@ def test_detaching_is_a_one_way_latch(granted, workspace):
 def test_a_detached_session_cannot_re_grant(granted, workspace):
     """Closes the obvious repair: the background turn revoked it, so just
     add it again."""
-    granted.standing.attach(TurnContext(user_present=False))
+    granted.standing.attach(TurnContext(user_present=False, device=host()))
     with pytest.raises(Denied, match="no longer attended"):
         granted.standing.add("fs.write", reason="re-granting myself",
                              path_prefix=workspace["root"])
@@ -121,7 +122,7 @@ def test_an_auto_tier_read_by_an_unattended_turn_still_trips_the_latch(
             tool="fs.read", args={"path": str(workspace["root"] / "notes.md")},
             origin=Origin.BACKGROUND, path_args=("path",),
         ),
-        TurnContext(user_present=False),
+        TurnContext(user_present=False, device=host()),
     )
     assert granted.standing.active() == []
 
@@ -135,7 +136,7 @@ def test_a_turn_from_another_session_cannot_use_the_grant(granted, turn, workspa
     target = workspace["root"] / "src" / "main.py"
     assert granted.authorize(write(target), turn).tier.value == "confirm"
 
-    foreign = TurnContext(user_present=True, session_id="some-other-session")
+    foreign = TurnContext(user_present=True, device=host(), session_id="some-other-session")
     assert not foreign.requires_fresh_approval(Origin.USER_DIRECTED, False)
     with pytest.raises(ApprovalRequired):
         granted.authorize(write(target), foreign)
@@ -150,7 +151,7 @@ def test_an_unadopted_turn_holds_no_membership(granted, workspace):
     This is the defence-in-depth half: a future caller that reaches `find`
     without going through `attach` still gets nothing.
     """
-    orphan = TurnContext(user_present=True)
+    orphan = TurnContext(user_present=True, device=host())
     assert orphan.session_id is None
     assert granted.standing.find(
         "fs.write", workspace["root"] / "src" / "main.py",
@@ -159,13 +160,20 @@ def test_an_unadopted_turn_holds_no_membership(granted, workspace):
 
 
 def test_attach_adopts_an_attended_turn_once(granted, workspace):
+    """Adoption stamps (session, device), not just session.
+
+    Phase 4 Step 3 made session identity a pair. Two devices in one session
+    hold two different memberships, which is how a standing grant made at the
+    laptop becomes invisible to a phone turn without a second gate beside the
+    membership check."""
     first = attended()
     granted.standing.attach(first)
-    assert first.session_id == granted.standing.session_id
+    assert first.session_id == granted.standing.member_id(first.device)
+    assert first.session_id.startswith(granted.standing.session_id + "@")
 
     # A turn that already names a session is not re-stamped, so a turn cannot
     # be laundered into a session it was not part of.
-    other = TurnContext(user_present=True, session_id="elsewhere")
+    other = TurnContext(user_present=True, device=host(), session_id="elsewhere")
     granted.standing.attach(other)
     assert other.session_id == "elsewhere"
 
@@ -228,7 +236,7 @@ def test_detaching_is_audited(granted, config, workspace):
     with pytest.raises(ApprovalRequired):
         granted.authorize(
             write(workspace["root"] / "src" / "main.py"),
-            TurnContext(user_present=False),
+            TurnContext(user_present=False, device=host()),
         )
     records = [json.loads(line) for line in config.audit_path.read_text().splitlines()]
     detach = [r for r in records if r["event"] == "session_detached"]

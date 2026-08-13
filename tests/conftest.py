@@ -6,6 +6,7 @@ from jarvis.approval import Approver
 from jarvis.audit import AuditLog
 from jarvis.broker import Broker
 from jarvis.config import PolicyConfig, ToolRule
+from jarvis.device import host
 from jarvis.killswitch import KillSwitch
 from jarvis.provenance import TurnContext
 from jarvis.tiers import Tier
@@ -86,4 +87,8 @@ def broker(config, approver):
 
 @pytest.fixture
 def turn():
-    return TurnContext(user_present=True)
+    # `device` is not optional in practice. A TurnContext with no device holds
+    # no standing grants by design (see device.py), so a fixture without one
+    # would quietly turn every standing-grant test into a test of the
+    # unknown-device refusal.
+    return TurnContext(user_present=True, device=host())

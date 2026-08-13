@@ -59,6 +59,7 @@ from pathlib import Path
 
 import enum
 
+from jarvis.device import UNKNOWN, Device, host
 from jarvis.errors import Denied
 from jarvis.paths import is_contained
 from jarvis.tiers import Origin
@@ -106,10 +107,20 @@ class StandingGrant:
     path_prefix: Path | None = None
     """When set, only calls whose resolved path sits under it match."""
 
+    device: Device = UNKNOWN
+    """Which machine the grant was issued at. Not spendable from another.
+
+    A standing grant is the user saying "stop asking me about this while I am
+    sitting here". The premise is presence, and presence is a property of a
+    place. Phase 5's phone turn is a different place, so a grant made at the
+    desk does not follow you out of the building — you re-grant if you still
+    want it, having seen the scope again from wherever you now are."""
+
     def describe(self) -> str:
         scope = f" under {self.path_prefix}" if self.path_prefix else ""
         remaining = int(self.expires_at - time.time())
-        return f"{self.tool}{scope} ({remaining}s left) — {self.reason}"
+        return (f"{self.tool}{scope} at {self.device.describe()} "
+                f"({remaining}s left) — {self.reason}")
 
     def covers(self, tool: str, resolved_path: Path | None) -> bool:
         if self.tool != tool:
@@ -130,12 +141,24 @@ class StandingGrants:
     and detaching it is irreversible — construct a new one for a new session.
     """
 
-    def __init__(self, session_id: str | None = None):
+    def __init__(self, session_id: str | None = None, device: Device | None = None):
         self.session_id = session_id or uuid.uuid4().hex[:12]
+        self.device = device or host()
+        """The session's primary device — where it was started.
+
+        Session identity is the pair. `member_id` is what a turn is stamped
+        with, so a turn from another device is not a member of this session
+        even when it carries the right session id, and the membership check
+        that already existed does the device check for free.
+        """
         self._grants: list[StandingGrant] = []
         self._attended = True
         self._last_attended = time.time()
         self._detached_reason = ""
+
+    def member_id(self, device: Device) -> str:
+        """Session identity as a turn sees it: session and device together."""
+        return f"{self.session_id}@{device.id or 'unknown'}"
 
     @property
     def attended(self) -> bool:
@@ -169,7 +192,12 @@ class StandingGrants:
             # Adopt. A turn arriving without a session joins the one already
             # running; it does not get to name a session of its own, so it
             # cannot claim membership of a session it was not part of.
-            turn.session_id = self.session_id
+            #
+            # What it is stamped with is (session, device), so two devices in
+            # one session hold two different memberships. That is the whole
+            # device-scoping mechanism: it rides on the membership check that
+            # was already here rather than adding a second gate beside it.
+            turn.session_id = self.member_id(turn.device)
         return None
 
     def _detach(self, reason: str) -> str:
@@ -191,6 +219,7 @@ class StandingGrants:
         path_prefix: Path | None = None,
         ttl: float = DEFAULT_TTL_SECONDS,
         authority: Authority = Authority.MANUAL,
+        device: Device | None = None,
     ) -> StandingGrant:
         """Create a standing grant.
 
@@ -215,6 +244,14 @@ class StandingGrants:
                 f"({self._detached_reason}); standing grants need a human present",
                 rule="standing.detached",
             )
+        issued_at_device = device or self.device
+        if not issued_at_device.known:
+            raise Denied(
+                "a standing grant must name the device it was issued at; the "
+                "device is derived from the transport and this connection has "
+                "none. See device.py.",
+                rule="standing.device_unknown",
+            )
         now = time.time()
         grant = StandingGrant(
             tool=tool,
@@ -223,6 +260,7 @@ class StandingGrants:
             expires_at=now + ttl,
             reason=reason,
             path_prefix=path_prefix.resolve() if path_prefix else None,
+            device=issued_at_device,
         )
         self._grants.append(grant)
         return grant
@@ -236,31 +274,56 @@ class StandingGrants:
         Every condition is checked here rather than at the call site so that a
         future caller cannot reach standing grants without passing through it.
 
-        Honesty about the first two lines: both are currently **subsumed** and
-        no test can distinguish them. `_detach` clears the grant list, so a
-        detached session has nothing to return anyway; and
-        `requires_fresh_approval` is False only when `user_present` is True, so
-        the second can never be the deciding branch. Deleting both leaves the
-        suite green — verified by mutation, not assumed.
+        Honesty about three of these lines: all three are currently
+        **subsumed** and no test can distinguish them.
+
+          `not self._attended`      `_detach` clears the grant list, so a
+                                    detached session has nothing to return.
+          `not turn.user_present`   `requires_fresh_approval` is False only
+                                    when `user_present` is True.
+          `not turn.device.known`   `add` refuses to issue a grant to an
+                                    unknown device, so the per-grant device
+                                    comparison below already skips every
+                                    grant for a device-less turn. Added in
+                                    Phase 4 Step 3 and found subsumed by
+                                    mutation the same day.
+
+        Deleting any of them leaves the suite green — verified by mutation,
+        not assumed.
 
         They stay because each is load-bearing under a plausible future edit
         (a `_detach` that stops clearing, a predicate that stops consulting
-        presence), and because a gate that is cheap and unreachable is a
-        better failure mode here than one that is missing. What they are not
-        is *tested*, and the README says so rather than counting them as
-        evidence.
+        presence, an `add` that stops requiring a device), and because a gate
+        that is cheap and unreachable is a better failure mode here than one
+        that is missing. What they are not is *tested*, and the README says so
+        rather than counting them as evidence.
         """
         if not self._attended:
             return None
         if not turn.user_present:
             return None
-        if turn.session_id != self.session_id:
+        if not turn.device.known:
+            # A turn whose device was never established. Checked before the
+            # membership comparison so the refusal names the real reason
+            # rather than "session mismatch".
+            return None
+        if turn.session_id != self.member_id(turn.device):
             # Includes session_id None: a turn nobody adopted holds no
-            # membership, and membership is what a standing grant is scoped to.
+            # membership, and membership is what a standing grant is scoped
+            # to. Since membership is (session, device), a phone turn in this
+            # session fails here — it holds a different membership, not a
+            # missing one.
             return None
         if turn.requires_fresh_approval(origin, args_tainted):
             return None
         for grant in self._grants:
+            if grant.device.id != turn.device.id:
+                # Belt to the membership braces above. That check already
+                # excludes a foreign device from the session, so this can only
+                # fire if a future edit lets a session span devices — which is
+                # a plausible edit, and the grant is the thing that must stay
+                # device-scoped whatever the session does.
+                continue
             if grant.covers(tool, resolved_path):
                 return grant
         return None

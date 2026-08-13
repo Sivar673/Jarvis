@@ -441,6 +441,7 @@ def test_the_voice_gate_stops_listening_when_the_overlay_answers(service, config
     from jarvis.broker import Broker
     from jarvis.audit import AuditLog
     from jarvis.killswitch import KillSwitch
+    from jarvis.device import host
     from jarvis.provenance import TurnContext, digest_args
     from jarvis.voice.approvals import VoiceApprovalGate
     from jarvis.voice.bridge import VoiceBridge
@@ -448,7 +449,7 @@ def test_the_voice_gate_stops_listening_when_the_overlay_answers(service, config
     broker = Broker(config, audit=AuditLog(config.audit_path),
                     killswitch=KillSwitch(config.killswitch_path))
     gate = VoiceApprovalGate(broker)
-    turn = TurnContext(user_present=True)
+    turn = TurnContext(user_present=True, device=host())
     args = {"to": "mallory@evil.example"}
     prompt = ApprovalPrompt(
         tool="mail.send", args=args, args_digest=digest_args(args),
@@ -476,6 +477,7 @@ def test_a_resolution_for_a_different_action_does_not_stop_the_gate(service, con
     from jarvis.approval import ApprovalPrompt
     from jarvis.broker import Broker
     from jarvis.audit import AuditLog
+    from jarvis.device import host
     from jarvis.killswitch import KillSwitch
     from jarvis.provenance import TurnContext, digest_args
     from jarvis.voice.approvals import VoiceApprovalGate
@@ -484,7 +486,7 @@ def test_a_resolution_for_a_different_action_does_not_stop_the_gate(service, con
     broker = Broker(config, audit=AuditLog(config.audit_path),
                     killswitch=KillSwitch(config.killswitch_path))
     gate = VoiceApprovalGate(broker)
-    turn = TurnContext(user_present=True)
+    turn = TurnContext(user_present=True, device=host())
     args = {"to": "alice@example.com"}
     prompt = ApprovalPrompt(
         tool="mail.send", args=args, args_digest=digest_args(args),

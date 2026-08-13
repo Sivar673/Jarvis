@@ -53,6 +53,7 @@ from jarvis.approval import ApprovalPrompt, mint
 from jarvis.audit import AuditLog
 from jarvis.chain import ProvenanceChain
 from jarvis.config import PolicyConfig
+from jarvis.device import Device
 from jarvis.errors import ApprovalRequired, Denied, KillSwitchEngaged
 from jarvis.killswitch import KillSwitch
 from jarvis.paths import (
@@ -412,7 +413,7 @@ class Broker:
         raise ApprovalRequired(prompt)
 
     def approve(self, prompt: ApprovalPrompt, turn: TurnContext,
-                *, channel: str = "unknown") -> None:
+                *, channel: str = "unknown", device: Device | None = None) -> None:
         """Record that the user consented to exactly this prompt.
 
         The host calls this after showing `prompt.render()` and getting a yes.
@@ -430,13 +431,25 @@ class Broker:
                 rule="approval.no_user",
             )
         turn.record_approval(mint(prompt))
+        answered_at = device or turn.device
         self.audit.write(
             "approved",
-            # Which channel said yes. With more than one approval surface,
-            # "was this a spoken token or a click?" is the first question
-            # anyone asks after an incident, and a log that cannot answer it
-            # is a log that gets a shrug.
+            # Which channel said yes, and *where*. With more than one approval
+            # surface, "was this a spoken token or a click?" is the first
+            # question anyone asks after an incident, and a log that cannot
+            # answer it is a log that gets a shrug. Phase 5 adds a phone, at
+            # which point "the overlay approved it" stops saying whether the
+            # person was at the desk — so the pair is recorded now, while
+            # there is one device and the migration is free.
             channel=channel,
+            device=answered_at.id or None,
+            device_kind=answered_at.kind,
+            # Recorded when the answer came from somewhere other than where
+            # the turn is running. Permitted — approving from your pocket is
+            # the point of a phone client — but it is the thing you would want
+            # to grep for first, so it is a field rather than an inference.
+            cross_device=(answered_at.known and turn.device.known
+                          and answered_at.id != turn.device.id) or None,
             tool=prompt.tool,
             turn=turn.turn_id,
             args_digest=prompt.args_digest[:16],

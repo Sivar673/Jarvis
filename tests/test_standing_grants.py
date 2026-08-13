@@ -14,6 +14,7 @@ import pytest
 from jarvis.broker import ToolRequest
 from jarvis.errors import ApprovalRequired, KillSwitchEngaged
 from jarvis.killswitch import KillSwitch
+from jarvis.device import host
 from jarvis.provenance import Channel, TurnContext
 from jarvis.standing import StandingGrants
 from jarvis.tiers import Origin
@@ -79,7 +80,7 @@ def test_standing_grant_is_ignored_for_tainted_arguments(granted, turn, workspac
 
 
 def test_standing_grant_is_ignored_on_background_turns(granted, workspace):
-    background = TurnContext(user_present=False)
+    background = TurnContext(user_present=False, device=host())
     with pytest.raises(ApprovalRequired):
         granted.authorize(
             write(workspace["root"] / "src" / "main.py", origin=Origin.BACKGROUND),

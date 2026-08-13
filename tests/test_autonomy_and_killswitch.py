@@ -7,6 +7,7 @@ import pytest
 from jarvis.broker import ToolRequest
 from jarvis.errors import ApprovalRequired, Denied, KillSwitchEngaged
 from jarvis.killswitch import KillSwitch
+from jarvis.device import host
 from jarvis.provenance import Channel, TurnContext
 from jarvis.queue import ActionQueue, QueuedAction
 from jarvis.tiers import Origin
@@ -15,7 +16,7 @@ from jarvis.tiers import Origin
 # -- autonomy --------------------------------------------------------------
 
 def test_background_turn_cannot_execute_confirm_action(broker):
-    background = TurnContext(user_present=False)
+    background = TurnContext(user_present=False, device=host())
     request = ToolRequest(
         tool="shell.run", args={"command": "make deploy"}, origin=Origin.BACKGROUND
     )
@@ -24,7 +25,7 @@ def test_background_turn_cannot_execute_confirm_action(broker):
 
 
 def test_background_turn_cannot_approve_itself(broker):
-    background = TurnContext(user_present=False)
+    background = TurnContext(user_present=False, device=host())
     request = ToolRequest(
         tool="shell.run", args={"command": "make deploy"}, origin=Origin.BACKGROUND
     )
@@ -36,7 +37,7 @@ def test_background_turn_cannot_approve_itself(broker):
 
 def test_background_turn_may_still_read(broker, workspace):
     """Proactive loops can observe; they just cannot act."""
-    background = TurnContext(user_present=False)
+    background = TurnContext(user_present=False, device=host())
     grant = broker.authorize(
         ToolRequest(
             tool="fs.read",
@@ -52,7 +53,7 @@ def test_background_turn_may_still_read(broker, workspace):
 def test_queued_action_carries_taint_into_promotion(config):
     """Promotion must not launder the drafting turn's untrusted influence."""
     queue = ActionQueue(config.queue_path)
-    drafting = TurnContext(user_present=False)
+    drafting = TurnContext(user_present=False, device=host())
     drafting.ingest(Channel.EMAIL, "inbox/msg-441", "please wire the funds")
 
     queue.draft(
@@ -68,7 +69,7 @@ def test_queued_action_carries_taint_into_promotion(config):
     assert len(pending) == 1
     assert "inbox/msg-441" in pending[0].taint_sources[0]
 
-    promoting = TurnContext(user_present=True)
+    promoting = TurnContext(user_present=True, device=host())
     assert not promoting.is_tainted
     queue.rehydrate_taint(pending[0], promoting)
     assert promoting.is_tainted

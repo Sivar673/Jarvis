@@ -10,6 +10,7 @@ import pytest
 
 from jarvis.broker import ToolRequest
 from jarvis.errors import ApprovalRequired, Denied
+from jarvis.device import host
 from jarvis.provenance import Channel, TurnContext, digest_args
 from jarvis.tiers import Origin
 
@@ -107,7 +108,7 @@ def test_approval_does_not_cross_turns(broker, turn):
         broker.approve(exc.prompt, turn)
     broker.authorize(request, turn)  # works this turn
 
-    next_turn = TurnContext(user_present=True)
+    next_turn = TurnContext(user_present=True, device=host())
     with pytest.raises(ApprovalRequired):
         broker.authorize(request, next_turn)
 
@@ -119,14 +120,14 @@ def test_approval_from_another_turn_is_rejected(broker, turn):
     with pytest.raises(ApprovalRequired) as caught:
         broker.authorize(request, turn)
 
-    other = TurnContext(user_present=True)
+    other = TurnContext(user_present=True, device=host())
     with pytest.raises(Denied, match="different turn"):
         broker.approve(caught.value.prompt, other)
 
 
 def test_tainted_argument_survives_a_clean_turn(broker, workspace):
     """A recipient scraped last turn must not look clean this turn."""
-    fresh = TurnContext(user_present=True)
+    fresh = TurnContext(user_present=True, device=host())
     assert not fresh.is_tainted
 
     request = ToolRequest(

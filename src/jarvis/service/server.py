@@ -60,6 +60,7 @@ from jarvis.approval import mint
 from jarvis.audit import AuditLog
 from jarvis.broker import GRANT_TTL_SECONDS, Broker, ToolRequest
 from jarvis.config import PolicyConfig
+from jarvis.device import UNKNOWN, Device, DeviceResolver
 from jarvis.errors import ApprovalRequired, Denied, KillSwitchEngaged
 from jarvis.killswitch import KillSwitch
 from jarvis.memory import WORKING, MemoryStore, content_digest as mem_digest
@@ -115,8 +116,9 @@ class TurnRegistry:
         this object sweeps. That is the Phase 4 defect: sweeping a turn used
         to be free because nothing outlived it."""
 
-    def begin(self, *, user_present: bool) -> TurnContext:
-        turn = TurnContext(user_present=user_present, recorder=self._recorder)
+    def begin(self, *, user_present: bool, device: Device = UNKNOWN) -> TurnContext:
+        turn = TurnContext(user_present=user_present, recorder=self._recorder,
+                           device=device)
         with self._lock:
             self._sweep_locked()
             self._turns[turn.turn_id] = turn
@@ -157,6 +159,7 @@ class BrokerService:
         socket_path: Path | None = None,
         standing: StandingGrants | None = None,
         pricing: Pricing | None = None,
+        devices: DeviceResolver | None = None,
     ):
         self.config = config
         self.audit = AuditLog(config.audit_path)          # the only writer
@@ -172,6 +175,13 @@ class BrokerService:
         self.handles = HandleTable(ttl=GRANT_TTL_SECONDS)
         self.bus = EventBus()
         self.cost = CostTracker(pricing)
+        self.devices = devices or DeviceResolver()
+        """Names the device behind each connection.
+
+        A resolver rather than a protocol field, because a client that could
+        say which device it is could say it was the laptop. See device.py."""
+
+        self._device_by_connection: dict[int, Device] = {}
         self._pending: dict[tuple[str, str], Any] = {}
         """Prompts this service actually issued, keyed by (turn, digest).
 
@@ -390,6 +400,7 @@ class BrokerService:
             self.bus.unsubscribe(connection_id)
             self._streams.pop(connection_id, None)
             self._connections.pop(connection_id, None)
+            self._device_by_connection.pop(connection_id, None)
             dropped = self.handles.drop_connection(connection_id)
             if dropped:
                 self.audit.write("handles_dropped", connection=connection_id,
@@ -411,18 +422,34 @@ class BrokerService:
 
     # -- methods ---------------------------------------------------------
 
-    def _rpc_hello(self, params: dict[str, Any], _connection: int) -> dict[str, Any]:
+    def _rpc_hello(self, params: dict[str, Any], connection_id: int) -> dict[str, Any]:
+        device = self.device_for(connection_id)
         return {"protocol": PROTOCOL_VERSION,
                 "session": self.standing.session_id,
+                # Told, not asked. The client learns which device the broker
+                # decided it is; there is no field here it could have filled in.
+                "device": device.to_wire(),
                 "roots": [str(r) for r in self.config.roots]}
 
-    def _rpc_begin_turn(self, params: dict[str, Any], _connection: int) -> dict[str, Any]:
-        turn = self.turns.begin(user_present=bool(params.get("user_present", True)))
+    def device_for(self, connection_id: int) -> Device:
+        """The device behind a connection, resolved once and remembered.
+
+        Once per connection rather than once per call so a resolver cannot
+        return different answers mid-connection — a device that changed under
+        a live session would silently move which standing grants apply.
+        """
+        if connection_id not in self._device_by_connection:
+            self._device_by_connection[connection_id] = self.devices.resolve(connection_id)
+        return self._device_by_connection[connection_id]
+
+    def _rpc_begin_turn(self, params: dict[str, Any], connection_id: int) -> dict[str, Any]:
+        turn = self.turns.begin(user_present=bool(params.get("user_present", True)),
+                                device=self.device_for(connection_id))
         self.bus.publish(ev.turn_started(
             turn.turn_id, user_present=turn.user_present,
             trigger=str(params.get("trigger", "unknown")),
         ))
-        return {"turn_id": turn.turn_id}
+        return {"turn_id": turn.turn_id, "device": turn.device.to_wire()}
 
     def _rpc_end_turn(self, params: dict[str, Any], _connection: int) -> dict[str, Any]:
         turn_id = params["turn_id"]
@@ -532,19 +559,23 @@ class BrokerService:
                 "approvals are bound to a prompt the broker produced"
             )
         channel = params.get("channel", "unknown")
-        self.broker.approve(prompt, turn, channel=channel)
+        self.broker.approve(prompt, turn, channel=channel,
+                            device=self.device_for(_connection))
         self._pending.pop((turn.turn_id, digest), None)
         self.bus.publish(ev.approval_resolved(turn.turn_id, digest,
                                               outcome="approved", channel=channel))
         return {"ok": True, "channel": channel}
 
     def _rpc_add_standing_grant(self, params: dict[str, Any],
-                                _connection: int) -> dict[str, Any]:
+                                connection_id: int) -> dict[str, Any]:
         authority = Authority(params.get("authority", "manual"))
         grant = self.standing.add(
             params["tool"], reason=params["reason"],
             path_prefix=Path(params["path_prefix"]) if params.get("path_prefix") else None,
             authority=authority,
+            # The device the request arrived on, not the session's. A grant
+            # belongs where it was made.
+            device=self.device_for(connection_id),
         )
         return {"describe": grant.describe()}
 

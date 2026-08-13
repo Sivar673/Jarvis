@@ -79,7 +79,13 @@
       "Bash(cp src/jarvis/broker.py /tmp/b.bak)",
       "Bash(.venv/bin/python -m pytest -q --tb=no)",
       "Bash(.venv/bin/python -m pytest tests/test_memory.py -q)",
-      "Bash(.venv/bin/python /private/tmp/claude-501/-Users-rithish-Jarvis/2ac06833-5084-44d3-9e9c-da656d1346d5/scratchpad/mutate2.py)"
+      "Bash(.venv/bin/python /private/tmp/claude-501/-Users-rithish-Jarvis/2ac06833-5084-44d3-9e9c-da656d1346d5/scratchpad/mutate2.py)",
+      "Bash(.venv/bin/python -m pytest -q --tb=line)",
+      "Bash(.venv/bin/python -m pytest tests/test_stdio_transport.py -q --tb=short)",
+      "Bash(.venv/bin/python -m pytest tests/test_stdio_transport.py -q)",
+      "Bash(.venv/bin/python -m pytest tests/test_events.py::test_a_resolution_for_a_different_action_does_not_stop_the_gate -q --tb=short)",
+      "Bash(.venv/bin/python -m pytest tests/test_device_identity.py -q --tb=short)",
+      "Bash(.venv/bin/python /private/tmp/claude-501/-Users-rithish-Jarvis/2ac06833-5084-44d3-9e9c-da656d1346d5/scratchpad/mutate3.py)"
     ]
   }
 }

@@ -20,6 +20,7 @@ import pytest
 from jarvis.broker import ToolRequest
 from jarvis.chain import ProvenanceChain
 from jarvis.config import DEFAULT_DURABLE, MemoryPolicy, PolicyConfig, TierPolicy
+from jarvis.device import host
 from jarvis.errors import ApprovalRequired, ConfigError, Denied
 from jarvis.memory import (
     DURABLE,
@@ -47,7 +48,7 @@ def store(service):
 
 
 def user_turn(service):
-    return service.turns.begin(user_present=True)
+    return service.turns.begin(user_present=True, device=host())
 
 
 # -- 1. retrieval cannot drop provenance ---------------------------------
@@ -257,7 +258,7 @@ def test_an_inferred_durable_write_is_refused(service, store):
 
 
 def test_a_background_turn_cannot_write_durably(service, store):
-    turn = service.turns.begin(user_present=False)
+    turn = service.turns.begin(user_present=False, device=host())
     with pytest.raises(MemoryRefused) as raised:
         store.write("fact", "x", tier=DURABLE, turn=turn,
                     origin=Origin.USER_DIRECTED)
@@ -385,7 +386,7 @@ def test_working_memory_dies_when_the_session_detaches(service, store, workspace
                 origin=Origin.USER_DIRECTED)
     assert store.stats() == {"working": 1, "durable": 1}
 
-    background = service.turns.begin(user_present=False)
+    background = service.turns.begin(user_present=False, device=host())
     service.broker.authorize(
         ToolRequest(tool="fs.read", args={"path": str(workspace["root"] / "notes.md")},
                     origin=Origin.INFERRED, path_args=("path",)),
@@ -544,7 +545,7 @@ def test_taint_survives_into_a_later_turn_and_suppresses_a_standing_grant(
 
     service.turns.end(turn1.turn_id)
     for _ in range(38):
-        service.turns.end(service.turns.begin(user_present=True).turn_id)
+        service.turns.end(service.turns.begin(user_present=True, device=host()).turn_id)
 
     service.standing.add("fs.write", reason="session writes",
                          path_prefix=workspace["root"])

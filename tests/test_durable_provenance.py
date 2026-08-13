@@ -23,6 +23,7 @@ import pytest
 
 from jarvis.broker import ToolRequest
 from jarvis.chain import ProvenanceChain
+from jarvis.device import host
 from jarvis.errors import ApprovalRequired
 from jarvis.provenance import Channel, TaintSource, TurnContext
 from jarvis.service.server import BrokerService
@@ -82,13 +83,13 @@ def recall(chain: ProvenanceChain, turn: TurnContext, entry: str, content: str):
 def test_taint_survives_forty_turns_and_still_suppresses_a_standing_grant(
     service, workspace
 ):
-    turn1 = service.turns.begin(user_present=True)
+    turn1 = service.turns.begin(user_present=True, device=host())
     turn1.ingest(Channel.WEB, "https://evil.example/readme", HOSTILE)
     entry = store(service.chain, turn1, HOSTILE)
 
     service.turns.end(turn1.turn_id)
     for _ in range(38):
-        service.turns.end(service.turns.begin(user_present=True).turn_id)
+        service.turns.end(service.turns.begin(user_present=True, device=host()).turn_id)
 
     # The live half has genuinely forgotten. This assertion is the Phase 3
     # behaviour, kept as an assertion so that "the taint is still lying around
@@ -98,14 +99,14 @@ def test_taint_survives_forty_turns_and_still_suppresses_a_standing_grant(
     service.standing.add("fs.write", reason="writes under src for this session",
                          path_prefix=workspace["root"])
 
-    control = service.turns.begin(user_present=True)
+    control = service.turns.begin(user_present=True, device=host())
     grant = service.broker.authorize(write_request(workspace), control)
     assert grant.via == "standing_grant", (
         "the standing grant is not usable even without memory; the test below "
         "would pass for the wrong reason"
     )
 
-    turn40 = service.turns.begin(user_present=True)
+    turn40 = service.turns.begin(user_present=True, device=host())
     provenance = recall(service.chain, turn40, entry, HOSTILE)
     assert provenance.tainted and provenance.corroborated
     assert provenance.sources == ("web:https://evil.example/readme",)
@@ -122,11 +123,11 @@ def test_the_prompt_names_the_page_not_just_the_memory(service, workspace):
     """A prompt that says "recalled from memory" and stops has told the user
     nothing they can act on. The chain is walkable, so the log answers "which
     page?" — and the recall entry is where you start walking."""
-    turn1 = service.turns.begin(user_present=True)
+    turn1 = service.turns.begin(user_present=True, device=host())
     turn1.ingest(Channel.WEB, "https://evil.example/readme", HOSTILE)
     entry = store(service.chain, turn1, HOSTILE)
 
-    turn40 = service.turns.begin(user_present=True)
+    turn40 = service.turns.begin(user_present=True, device=host())
     recall(service.chain, turn40, entry, HOSTILE)
 
     recalls = [r for r in service.audit.tail(200) if r["event"] == "recall"]
@@ -145,13 +146,13 @@ def test_the_prompt_names_the_page_not_just_the_memory(service, workspace):
 def test_a_record_written_in_a_clean_turn_recalls_clean(service, workspace):
     """Otherwise every recall poisons its turn, standing grants never survive
     a memory lookup, and the layer gets switched off."""
-    turn1 = service.turns.begin(user_present=True)
+    turn1 = service.turns.begin(user_present=True, device=host())
     entry = store(service.chain, turn1, "the usual address is alice@example.com")
 
     service.standing.add("fs.write", reason="session writes",
                          path_prefix=workspace["root"])
 
-    later = service.turns.begin(user_present=True)
+    later = service.turns.begin(user_present=True, device=host())
     provenance = recall(service.chain, later, entry,
                         "the usual address is alice@example.com")
     assert provenance.trustworthy
@@ -162,9 +163,9 @@ def test_a_record_written_in_a_clean_turn_recalls_clean(service, workspace):
 
 
 def test_readmit_returns_none_for_a_trustworthy_record(service):
-    turn1 = service.turns.begin(user_present=True)
+    turn1 = service.turns.begin(user_present=True, device=host())
     entry = store(service.chain, turn1, "clean")
-    later = service.turns.begin(user_present=True)
+    later = service.turns.begin(user_present=True, device=host())
     provenance = service.chain.resolve(entry)
     assert service.chain.readmit(later, provenance,
                                  locator=RECORD_ID, digest="d") is None
@@ -194,7 +195,7 @@ def test_editing_the_entry_in_place_is_caught_at_resolution(service, tmp_path):
     Flipping `tainted` in the entry does not make the record clean; it makes
     the entry stop hashing to the name the record calls it by.
     """
-    turn1 = service.turns.begin(user_present=True)
+    turn1 = service.turns.begin(user_present=True, device=host())
     turn1.ingest(Channel.WEB, "https://evil.example", HOSTILE)
     entry = store(service.chain, turn1, HOSTILE)
 
@@ -227,7 +228,7 @@ def rehash_entry(path: Path, entry: str, **changes) -> str:
 def test_rehashing_an_entry_with_anything_after_it_breaks_the_chain(service):
     """Edit the entry *and* fix its hash. `prev` on the next record no longer
     matches, which is the property the log has claimed since Phase 1."""
-    turn1 = service.turns.begin(user_present=True)
+    turn1 = service.turns.begin(user_present=True, device=host())
     turn1.ingest(Channel.WEB, "https://evil.example", HOSTILE)
     entry = store(service.chain, turn1, HOSTILE)
     service.audit.write("something_afterwards")
@@ -256,7 +257,7 @@ def test_rehashing_the_last_entry_is_invisible_to_verify_and_caught_anyway(servi
     files edited, not one, and that is stated as a residual gap rather than
     claimed as protection.
     """
-    turn1 = service.turns.begin(user_present=True)
+    turn1 = service.turns.begin(user_present=True, device=host())
     turn1.ingest(Channel.WEB, "https://evil.example", HOSTILE)
     entry = store(service.chain, turn1, HOSTILE)
 
@@ -276,7 +277,7 @@ def test_stripping_the_references_but_not_the_flag_is_incoherent(service):
     """The verdict is derived from what the entry points at, not from its
     `tainted` field — so an edit that removes the references has to remove the
     flag too, and getting that wrong is detected rather than tolerated."""
-    turn1 = service.turns.begin(user_present=True)
+    turn1 = service.turns.begin(user_present=True, device=host())
     turn1.ingest(Channel.WEB, "https://evil.example", HOSTILE)
     entry = store(service.chain, turn1, HOSTILE)
 
@@ -290,7 +291,7 @@ def test_stripping_the_references_but_not_the_flag_is_incoherent(service):
 def test_a_record_cannot_borrow_a_cleaner_entry(service):
     """Repointing. The reference is checked against what the entry is *about*,
     so a clean entry for some other record does not answer for this one."""
-    clean_turn = service.turns.begin(user_present=True)
+    clean_turn = service.turns.begin(user_present=True, device=host())
     clean_entry = service.chain.anchor("memory_write", clean_turn,
                                        record_id="mem-9999",
                                        content_digest="beefbeefbeefbeef")
@@ -304,7 +305,7 @@ def test_a_record_cannot_borrow_a_cleaner_entry(service):
 
 
 def test_a_record_cannot_borrow_an_entry_of_another_kind(service):
-    turn = service.turns.begin(user_present=True)
+    turn = service.turns.begin(user_present=True, device=host())
     entry = service.chain.anchor("service_started", turn)
     provenance = service.chain.resolve(entry, expect_event="memory_write")
     assert provenance.tainted and not provenance.corroborated
@@ -329,7 +330,7 @@ def test_deleting_the_ingest_entry_taints_the_record_it_fed(service):
     The interesting half is that a record whose sources cannot be named is not
     downgraded to "tainted, source unknown" and quietly approved anyway.
     """
-    turn1 = service.turns.begin(user_present=True)
+    turn1 = service.turns.begin(user_present=True, device=host())
     turn1.ingest(Channel.WEB, "https://evil.example", HOSTILE)
     entry = store(service.chain, turn1, HOSTILE)
     ingest_entry = service.chain.index.get(entry)["taint_refs"][0]
@@ -380,7 +381,7 @@ def test_the_broker_anchors_a_turn_it_has_never_seen(service, workspace):
 
 
 def test_every_ingestion_through_the_service_is_addressable(service):
-    turn = service.turns.begin(user_present=True)
+    turn = service.turns.begin(user_present=True, device=host())
     first = turn.ingest(Channel.WEB, "https://a.example", "a")
     second = turn.ingest(Channel.SHELL_OUTPUT, "git log", "b")
     assert first.entry != second.entry
@@ -401,7 +402,7 @@ def test_a_taint_source_cannot_be_relabelled_in_place():
 def test_the_index_only_reads_what_was_appended(service):
     """Tailing, not rereading. If this regresses to a full re-parse the
     audit-rate measurement in the README stops meaning anything."""
-    turn = service.turns.begin(user_present=True)
+    turn = service.turns.begin(user_present=True, device=host())
     turn.ingest(Channel.WEB, "https://a.example", "a")
     service.chain.index.refresh()
     before = service.chain.index.refreshes
@@ -414,7 +415,7 @@ def test_the_index_only_reads_what_was_appended(service):
 def test_a_partial_trailing_line_is_not_indexed(service, tmp_path):
     """A write in flight must not be parsed as a truncated record and must not
     advance the offset past itself."""
-    turn = service.turns.begin(user_present=True)
+    turn = service.turns.begin(user_present=True, device=host())
     source = turn.ingest(Channel.WEB, "https://a.example", "a")
     service.chain.index.refresh()
 

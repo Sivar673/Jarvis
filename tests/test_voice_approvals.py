@@ -22,6 +22,7 @@ from jarvis.broker import Broker, ToolRequest
 from jarvis.config import PolicyConfig, ToolRule
 from jarvis.errors import ApprovalRequired, Denied, KillSwitchEngaged
 from jarvis.killswitch import KillSwitch
+from jarvis.device import host
 from jarvis.provenance import Channel, TurnContext, digest_args
 from jarvis.standing import Authority, StandingGrants
 from jarvis.tiers import Origin, Tier
@@ -153,7 +154,7 @@ def test_the_token_is_random_per_prompt(gate, voice_broker, speak, clock):
     cannot prepare the phrase before the prompt exists."""
     seen = set()
     for _ in range(40):
-        turn = TurnContext(user_present=True)
+        turn = TurnContext(user_present=True, device=host())
         seen.add(gate.arm(mail_prompt(turn), turn, speak=speak).token)
         gate.cancel()
     assert len(seen) > 5, "the token looks fixed or barely varying"
@@ -525,7 +526,7 @@ def test_a_voice_approval_is_still_bound_to_the_arguments(
 def test_a_voice_approval_on_an_unattended_turn_is_refused(gate, speak, clock):
     """`Broker.approve` refuses a turn with no user present. Voice cannot
     route around the autonomy switch."""
-    background = TurnContext(user_present=False)
+    background = TurnContext(user_present=False, device=host())
     pending = gate.arm(mail_prompt(background), background, speak=speak)
     with pytest.raises(Denied, match="no user present"):
         gate.offer(heard(gate, clock, f"confirm {pending.token}"), background)
