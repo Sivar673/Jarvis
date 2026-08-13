@@ -62,6 +62,7 @@ from jarvis.broker import GRANT_TTL_SECONDS, Broker, ToolRequest
 from jarvis.config import PolicyConfig
 from jarvis.errors import ApprovalRequired, Denied, KillSwitchEngaged
 from jarvis.killswitch import KillSwitch
+from jarvis.memory import WORKING, MemoryStore, content_digest as mem_digest
 from jarvis.provenance import Channel, IngestRecorder, TurnContext
 from jarvis.service import events as ev
 from jarvis.service.events import CostTracker, EventBus, Pricing, Usage
@@ -162,9 +163,12 @@ class BrokerService:
         self.killswitch = KillSwitch(config.killswitch_path)
         self.standing = standing or StandingGrants()      # the only session
         self.broker = Broker(config, audit=self.audit,
-                             killswitch=self.killswitch, standing=self.standing)
+                             killswitch=self.killswitch, standing=self.standing,
+                             on_session_detached=self._session_detached)
         self.chain = self.broker.chain                     # the durable half
         self.turns = TurnRegistry(self.chain.recorder)     # the live half
+        self.memory = MemoryStore(config.memory_path, config.memory,
+                                  self.chain, self.audit)  # the only store
         self.handles = HandleTable(ttl=GRANT_TTL_SECONDS)
         self.bus = EventBus()
         self.cost = CostTracker(pricing)
@@ -543,6 +547,145 @@ class BrokerService:
             authority=authority,
         )
         return {"describe": grant.describe()}
+
+    # -- memory ----------------------------------------------------------
+    #
+    # Both methods go through `authorize` first. `memory.write` and
+    # `memory.recall` are tools like any other and `policy.toml` gives them a
+    # tier, so "does a human get asked about this" is answered by the same
+    # machinery that answers it for `fs.write`. Admission runs afterwards and
+    # answers a different question — see memory.py.
+
+    def _rpc_memory_write(self, params: dict[str, Any], connection_id: int) -> dict[str, Any]:
+        turn = self.turns.get(params["turn_id"])
+        tier = str(params.get("tier", WORKING))
+        key = str(params["key"])
+        content = str(params["content"])
+        origin = Origin(params.get("origin", "inferred"))
+
+        # The tool call is authorized on the key and a digest, never on the
+        # content. An approval prompt that quoted the whole body would put the
+        # content on screen and — through PromptWire — into every subscriber's
+        # event stream, which is a disclosure surface the store is otherwise
+        # closed against.
+        verdict = self._authorize_internal(
+            tool="memory.write", turn=turn, origin=origin,
+            args={"key": key, "tier": tier,
+                  "bytes": len(content), "digest": mem_digest(content)},
+            connection_id=connection_id,
+        )
+        if verdict is not None:
+            return verdict
+
+        try:
+            record = self.memory.write(key, content, tier=tier, turn=turn,
+                                       origin=origin)
+        except Denied as exc:
+            return Verdict(granted=False, denied_reason=str(exc),
+                           denied_rule=exc.rule or "memory.refused").to_wire()
+        return {"granted": True, "key": record.key, "tier": record.tier,
+                "record_id": record.record_id, "entry": record.entry}
+
+    def _rpc_memory_recall(self, params: dict[str, Any], connection_id: int) -> dict[str, Any]:
+        """Recall, resolve, readmit, return.
+
+        `Recalled.read(turn)` is called here rather than being left to the
+        client, because the client is on the other side of a socket and
+        `Recalled` does not cross it. What crosses is text that has already
+        had its provenance readmitted into the turn — so by the time a client
+        holds the content, the turn it belongs to is already tainted if the
+        record's chain says it should be.
+        """
+        turn = self.turns.get(params["turn_id"])
+        verdict = self._authorize_internal(
+            tool="memory.recall", turn=turn,
+            origin=Origin(params.get("origin", "inferred")),
+            args={"key": params.get("key"), "contains": params.get("contains"),
+                  "tier": params.get("tier")},
+            connection_id=connection_id,
+        )
+        if verdict is not None:
+            return verdict
+
+        found = self.memory.recall(
+            key=params.get("key"), contains=params.get("contains"),
+            tier=params.get("tier"), limit=int(params.get("limit", 10)),
+        )
+        records = []
+        for recalled in found:
+            records.append({
+                "key": recalled.key,
+                "tier": recalled.tier,
+                "content": recalled.read(turn),      # readmits; see memory.py
+                "tainted": recalled.provenance.tainted,
+                "suspect": recalled.suspect,
+                "provenance": recalled.provenance.describe(),
+                "entry": recalled.provenance.entry,
+            })
+        self.audit.write("memory_recall", turn=turn.turn_id,
+                         key=params.get("key"), contains=params.get("contains"),
+                         found=len(records),
+                         tainted=any(r["tainted"] for r in records) or None,
+                         suspect=[r["key"] for r in records if r["suspect"]] or None)
+        return {"granted": True, "records": records}
+
+    def _rpc_memory_forget(self, params: dict[str, Any], connection_id: int) -> dict[str, Any]:
+        turn = self.turns.get(params["turn_id"])
+        verdict = self._authorize_internal(
+            tool="memory.forget", turn=turn,
+            origin=Origin(params.get("origin", "inferred")),
+            args={"key": str(params["key"])},
+            connection_id=connection_id,
+        )
+        if verdict is not None:
+            return verdict
+        return {"granted": True,
+                "forgotten": self.memory.forget(str(params["key"]), turn=turn)}
+
+    def _session_detached(self, reason: str) -> None:
+        """The attendance latch tripped. Working memory goes with the session.
+
+        Same one-way latch as standing grants and the same argument: coming
+        back to the keyboard is a new session, not a resumed one. The durable
+        tier is untouched, which is the difference between the tiers stated as
+        behaviour rather than as a docstring.
+        """
+        self.memory.clear_working(reason)
+
+    def _rpc_memory_status(self, params: dict[str, Any], _connection: int) -> dict[str, Any]:
+        return {**self.memory.stats(),
+                "suspect": [key for key, _ in self.memory.integrity()]}
+
+    def _authorize_internal(
+        self, *, tool: str, turn: TurnContext, origin: Origin,
+        args: dict[str, Any], connection_id: int,
+    ) -> dict[str, Any] | None:
+        """Run a service-owned action through the broker.
+
+        Returns a wire verdict to send back, or None when the call may
+        proceed. The grant is issued and immediately consumed here rather than
+        handed out as a handle: nothing leaves the service for these, so there
+        is no executor on the far side to hold a capability.
+        """
+        request = ToolRequest(tool=tool, args={k: v for k, v in args.items()
+                                               if v is not None},
+                              origin=origin)
+        try:
+            grant = self.broker.authorize(request, turn)
+        except KillSwitchEngaged as exc:
+            self.handles.revoke_all()
+            return Verdict(granted=False, halted=True, denied_reason=str(exc),
+                           denied_rule="killswitch").to_wire()
+        except ApprovalRequired as exc:
+            self._pending[(turn.turn_id, exc.prompt.args_digest)] = exc.prompt
+            wire = PromptWire.from_prompt(exc.prompt)
+            self.bus.publish(ev.approval_pending(turn.turn_id, wire))
+            return Verdict(granted=False, prompt=wire).to_wire()
+        except Denied as exc:
+            return Verdict(granted=False, denied_reason=str(exc),
+                           denied_rule=exc.rule or "").to_wire()
+        grant.consume()
+        return None
 
     def _rpc_subscribe(self, params: dict[str, Any], connection_id: int) -> dict[str, Any]:
         """Turn this connection into an event stream.

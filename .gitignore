@@ -6,6 +6,7 @@ __pycache__/
 # Operational state, never committed.
 audit.jsonl
 queue.jsonl
+memory.jsonl
 HALTED
 
 # Tauri build output

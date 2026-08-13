@@ -25,10 +25,28 @@ would make protection depend on a caller correctly declaring itself a mutator
 — a new `fs.chmod` that forgot the flag would sail through. Unknown tool,
 unknown intent, refused.
 
+**Phase 4 adds a second, stricter category.** The memory store is not merely
+protected, it is *secret*: no tool may touch it at all, read included. The
+"reads are still allowed" argument above turns entirely on `policy.toml` and
+the source being in git and world-readable, so treating them as secret would
+buy nothing real. None of that is true of the memory store. It is not in git,
+it is 0600, and it holds whatever the user asked the assistant to remember.
+
+There is a second reason, and it is the structural one. Memory content is
+supposed to arrive through `memory.recall`, which resolves each record's
+provenance and readmits it into the turn. `fs.read` on the store file would
+hand the same bytes over with none of that — the turn would be tainted as a
+file read, which is safe, but the per-record chain would be bypassed and the
+store's whole point along with it. A retrieval path that returns content
+without its audit reference is exactly what memory.py is built to make
+impossible; leaving `fs.read` as an alternate route would make that a
+convention rather than a property.
+
 What this does NOT cover, and it is the significant gap: `shell.run` takes no
 `path_args`, so `sh -c 'echo ... > policy.toml'` never reaches this check.
 Shell is confirm-tier, so it costs an approval — but a standing grant on
-`shell.run` re-opens the hole completely. See README, residual gaps.
+`shell.run` re-opens the hole completely. `cat memory.jsonl` is the same hole
+pointed at the secret category. See README, residual gaps.
 """
 
 from __future__ import annotations
@@ -74,6 +92,10 @@ def protected_paths(config: "PolicyConfig") -> tuple[Path, ...]:
                            means forgeable: append an item, wait for the user
                            to promote it in a foreground turn.
       HALTED               the kill-switch sentinel.
+      memory.jsonl         writable state that steers future behaviour, which
+                           is closer to policy than to data. Also secret —
+                           see `secret_paths`, which is the check that
+                           actually fires for it.
     """
     candidates = [
         package_dir(),
@@ -81,6 +103,7 @@ def protected_paths(config: "PolicyConfig") -> tuple[Path, ...]:
         config.audit_path,
         config.queue_path,
         config.killswitch_path,
+        getattr(config, "memory_path", None),
     ]
     seen: dict[str, Path] = {}
     for candidate in candidates:
@@ -91,14 +114,43 @@ def protected_paths(config: "PolicyConfig") -> tuple[Path, ...]:
     return tuple(seen.values())
 
 
+def secret_paths(config: "PolicyConfig") -> tuple[Path, ...]:
+    """Paths no tool may touch at all, reads included.
+
+    Currently one: the durable memory store. The bar for adding to this list
+    is higher than for `protected_paths` — a path belongs here only when
+    *disclosure* through a tool is itself the harm, and when there is a
+    non-tool route to the same content for the legitimate case. Memory
+    qualifies on both: it holds user content that is nowhere else, and
+    `memory.recall` exists precisely so the assistant can reach it with
+    provenance attached.
+    """
+    candidate = getattr(config, "memory_path", None)
+    if candidate is None:
+        return ()
+    return (Path(candidate).expanduser().resolve(),)
+
+
 def violation(path: Path, *, tool: str | None, config: "PolicyConfig") -> str | None:
     """Return a refusal reason if ``tool`` may not touch ``path``, else None.
 
     ``path`` must already be resolved. ``tool`` of None means the caller could
     not name one, which is treated as unknown and refused — the CLI passes a
     real tool name so that `jarvis check fs.read policy.toml` still answers.
+
+    Secrets are checked before the read allowlist, because the allowlist is
+    what they are an exception to.
     """
     from jarvis.paths import is_contained
+
+    for secret in secret_paths(config):
+        if is_contained(path, secret):
+            return (
+                f"{path} is the assistant's memory store; no tool may read or "
+                f"write it, including {tool or 'unknown tool'}. Recall goes "
+                f"through memory.recall, which attaches each record's "
+                f"provenance; a file read would not."
+            )
 
     if tool in READ_ONLY_TOOLS:
         return None

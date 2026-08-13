@@ -60,6 +60,13 @@ def config(workspace, tmp_path):
         audit_path=tmp_path / "audit.jsonl",
         killswitch_path=tmp_path / "HALTED",
         queue_path=tmp_path / "queue.jsonl",
+        # Inside the root on purpose, which is also where it sits in the real
+        # deployment (~/Jarvis is a declared root). Putting it outside would
+        # make the self-protection tests pass on containment instead — the
+        # secret check would never be the reason. Left at its default it
+        # writes into the real ~/Jarvis, which is how the first Phase 4 test
+        # run put a file in the working tree.
+        memory_path=workspace["root"] / "memory.jsonl",
     )
 
 

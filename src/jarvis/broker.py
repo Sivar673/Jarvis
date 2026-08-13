@@ -205,12 +205,22 @@ class Broker:
         audit: AuditLog | None = None,
         killswitch: KillSwitch | None = None,
         standing: StandingGrants | None = None,
+        on_session_detached: Any = None,
     ):
         self.config = config
         self.audit = audit or AuditLog(config.audit_path)
         self.chain = ProvenanceChain(self.audit)
         self.killswitch = killswitch or KillSwitch(config.killswitch_path)
         self.standing = standing or StandingGrants()
+        self.on_session_detached = on_session_detached
+        """Called with the detach reason when the attendance latch trips.
+
+        The broker does not know what else is session-scoped — working memory
+        is, and Phase 5 will add more — so it announces rather than reaches.
+        A callback and not an event, because this has to run inside the same
+        call that detached: anything session-scoped must be gone before the
+        next authorization is decided, not shortly afterwards."""
+
         # Deliberately no `approver` here. The broker never asks a human
         # anything; it raises ApprovalRequired and the host decides. Holding
         # an approver would make "just auto-approve in this context" a
@@ -280,6 +290,8 @@ class Broker:
         if detached is not None:
             self.audit.write("session_detached", session=self.standing.session_id,
                              reason=detached, turn=turn.turn_id)
+            if self.on_session_detached is not None:
+                self.on_session_detached(detached)
 
         # 2a. Resolution. An argument that would resolve after the prompt is
         #     built voids the argument binding an approval rests on, so it is

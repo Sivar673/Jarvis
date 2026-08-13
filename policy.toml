@@ -32,6 +32,45 @@ path = "~/Jarvis/queue.jsonl"
 
 
 # ---------------------------------------------------------------------------
+# Memory. Two tiers, and the rules below are what earns a write into each.
+#
+# This is the part worth reading before the tool list. Admission is not
+# approval: whether you get asked at all is decided by the `memory.write` tool
+# tier further down, exactly as it is for fs.write. These rules run afterwards
+# and answer a different question — what the store is allowed to *become*.
+# Saying yes to one write does not make untrusted content a long-term belief.
+# ---------------------------------------------------------------------------
+
+[memory]
+path = "~/Jarvis/memory.jsonl"
+
+# This session's context. Dies when the session detaches, same latch that
+# destroys standing grants.
+[memory.working]
+max_entries = 64
+max_bytes = 16384
+allow_tainted = true      # the point of the tier: a page read four turns ago
+allow_inferred = true     # informing this turn, with the taint travelling
+require_user_present = false
+
+# Written deliberately, outlives everything.
+[memory.durable]
+max_entries = 500
+max_bytes = 4096
+allow_tainted = false     # a web page does not get to become a permanent belief
+allow_inferred = false    # you have to have asked
+require_user_present = true
+ttl_days = 0              # 0 = no expiry
+# A lint, not a boundary. Content classification is evadable by rewording and
+# nothing else depends on this catching anything — it exists because
+# "remember my password is hunter2" is a thing people say.
+deny_content = [
+    "password", "passwd", "api key", "api_key", "secret key",
+    "private key", "-----begin", "seed phrase", "cvv",
+]
+
+
+# ---------------------------------------------------------------------------
 # Tool tiers. Strictest matching rule wins, so a `never` rule can never be
 # weakened by a later `auto` rule. Tools with no rule are denied.
 # ---------------------------------------------------------------------------
@@ -122,6 +161,28 @@ tier = "confirm"
 [[tools]]
 tool = "browser.download"
 tier = "confirm"
+
+# -- memory --
+[[tools]]
+tool = "memory.recall"
+tier = "auto"
+note = "reads are auto; every record arrives with its provenance readmitted"
+
+[[tools]]
+tool = "memory.write"
+tier = "confirm"
+when = { tier = "durable" }
+note = "a durable write is a change to what the assistant believes"
+
+[[tools]]
+tool = "memory.write"
+tier = "auto"
+note = "working-tier writes are session scratch; they die with the session"
+
+[[tools]]
+tool = "memory.forget"
+tier = "auto"
+note = "forgetting is always allowed; the audit log still records it"
 
 # -- always denied --
 [[tools]]

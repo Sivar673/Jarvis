@@ -81,6 +81,81 @@ class ToolRule:
 
 
 @dataclass(frozen=True)
+class TierPolicy:
+    """What earns a write into one memory tier.
+
+    This is the design problem of the memory tier, and it lives here — in the
+    file the operator edits — rather than in a prompt buried in the code. The
+    assistant does not decide what is worth remembering; policy decides what is
+    *eligible* to be remembered, and the assistant proposes within that.
+
+    Admission is not approval and does not replace it. Whether the user is
+    asked at all is the tool tier's job (`[[tools]] tool = "memory.write"`),
+    which is the machinery every other action already goes through. These
+    rules run afterwards and answer a different question: **a user saying yes
+    is not enough to make something a long-term belief.** Hostile content the
+    user waved through in a hurry is exactly what a durable store must not
+    silently accumulate.
+    """
+
+    max_entries: int
+    max_bytes: int
+    allow_tainted: bool
+    """Whether content derived from untrusted input may enter this tier.
+
+    True for working context — a page you just read informing the next turn is
+    the entire point of it, and the taint travels with the record. False for
+    durable, because "the assistant permanently believes something a web page
+    said" is a different and much worse proposition than "the assistant is
+    still thinking about a page it read four turns ago"."""
+
+    allow_inferred: bool
+    """Whether the assistant may write without being asked to."""
+
+    require_user_present: bool
+    ttl_days: int = 0
+    """0 means no expiry. Applied on read, not by a sweeper: a record that has
+    aged out stops being recalled immediately, whether or not anything has run
+    since."""
+
+    deny_content: tuple[str, ...] = ()
+    """Substrings that disqualify content from this tier, case-folded.
+
+    **This is a lint, not a boundary**, and the distinction matters enough to
+    say twice. Classification by content is not a security control — that is
+    the argument provenance.py makes for tracking taint by channel — and
+    anything here can be evaded by rewording. It exists because "remember my
+    password is hunter2" is a thing users say to assistants, and refusing the
+    obvious cases is worth doing even though refusing all cases is impossible.
+    Nothing else in the system depends on it catching anything."""
+
+
+DEFAULT_WORKING = TierPolicy(
+    max_entries=64, max_bytes=16_384, allow_tainted=True, allow_inferred=True,
+    require_user_present=False,
+)
+DEFAULT_DURABLE = TierPolicy(
+    max_entries=500, max_bytes=4_096, allow_tainted=False, allow_inferred=False,
+    require_user_present=True, ttl_days=0,
+    deny_content=("password", "passwd", "api key", "api_key", "secret key",
+                  "private key", "-----begin", "seed phrase", "cvv"),
+)
+
+
+@dataclass(frozen=True)
+class MemoryPolicy:
+    working: TierPolicy = DEFAULT_WORKING
+    durable: TierPolicy = DEFAULT_DURABLE
+
+    def tier(self, name: str) -> TierPolicy:
+        if name == "working":
+            return self.working
+        if name == "durable":
+            return self.durable
+        raise ConfigError(f"unknown memory tier {name!r}")
+
+
+@dataclass(frozen=True)
 class PolicyConfig:
     roots: list[Path]
     """Resolved project roots. Filesystem access outside these is denied."""
@@ -96,6 +171,10 @@ class PolicyConfig:
     audit_path: Path = field(default_factory=lambda: Path.home() / "Jarvis" / "audit.jsonl")
     killswitch_path: Path = field(default_factory=lambda: Path.home() / "Jarvis" / "HALTED")
     queue_path: Path = field(default_factory=lambda: Path.home() / "Jarvis" / "queue.jsonl")
+    memory_path: Path = field(default_factory=lambda: Path.home() / "Jarvis" / "memory.jsonl")
+    """The durable store. Protected *and* secret — see selfprotect.py."""
+
+    memory: MemoryPolicy = field(default_factory=MemoryPolicy)
 
     policy_path: Path = field(default_factory=lambda: DEFAULT_CONFIG_PATH)
     """Where this config was loaded from.
@@ -139,7 +218,8 @@ def load(path: Path | None = None) -> PolicyConfig:
     with path.open("rb") as handle:
         raw = tomllib.load(handle)
 
-    unknown = set(raw) - {"roots", "audit", "killswitch", "queue", "tools", "deny"}
+    unknown = set(raw) - {"roots", "audit", "killswitch", "queue", "tools", "deny",
+                          "memory"}
     if unknown:
         raise ConfigError(f"{path}: unknown top-level section(s): {sorted(unknown)}")
 
@@ -174,6 +254,18 @@ def load(path: Path | None = None) -> PolicyConfig:
     extra_deny = tuple(str(p).casefold() for p in deny_section.get("patterns", []))
 
     home = Path.home()
+    memory_section = raw.get("memory", {})
+    unknown_memory = set(memory_section) - {"path", "working", "durable"}
+    if unknown_memory:
+        raise ConfigError(
+            f"{path}: unknown key(s) in [memory]: {sorted(unknown_memory)}"
+        )
+    memory = MemoryPolicy(
+        working=_parse_tier_policy(memory_section.get("working"), DEFAULT_WORKING,
+                                   f"{path}: [memory.working]"),
+        durable=_parse_tier_policy(memory_section.get("durable"), DEFAULT_DURABLE,
+                                   f"{path}: [memory.durable]"),
+    )
     return PolicyConfig(
         roots=roots,
         read_only_roots=read_only,
@@ -182,5 +274,45 @@ def load(path: Path | None = None) -> PolicyConfig:
         audit_path=Path(raw.get("audit", {}).get("path", home / "Jarvis" / "audit.jsonl")).expanduser(),
         killswitch_path=Path(raw.get("killswitch", {}).get("path", home / "Jarvis" / "HALTED")).expanduser(),
         queue_path=Path(raw.get("queue", {}).get("path", home / "Jarvis" / "queue.jsonl")).expanduser(),
+        memory_path=Path(memory_section.get("path", home / "Jarvis" / "memory.jsonl")).expanduser(),
+        memory=memory,
         policy_path=path.expanduser().resolve(),
+    )
+
+
+def _parse_tier_policy(raw: dict | None, default: TierPolicy, context: str) -> TierPolicy:
+    """Strict, like the rest of this loader.
+
+    A typo'd key in a memory policy is the same failure mode as a typo'd deny
+    rule: a line that looks like it tightens something and does nothing. The
+    difference here is that the mistake is silently *permissive* — writing
+    `allow_taint = false` instead of `allow_tainted` leaves the default in
+    place, and for a tier whose default is True that opens the store to
+    untrusted content.
+    """
+    if raw is None:
+        return default
+    known = {"max_entries", "max_bytes", "allow_tainted", "allow_inferred",
+             "require_user_present", "ttl_days", "deny_content"}
+    unknown = set(raw) - known
+    if unknown:
+        raise ConfigError(
+            f"{context}: unknown key(s) {sorted(unknown)}; expected {sorted(known)}"
+        )
+    for flag in ("allow_tainted", "allow_inferred", "require_user_present"):
+        if flag in raw and not isinstance(raw[flag], bool):
+            raise ConfigError(f"{context}: {flag} must be true or false")
+    for number in ("max_entries", "max_bytes", "ttl_days"):
+        if number in raw and (not isinstance(raw[number], int) or raw[number] < 0):
+            raise ConfigError(f"{context}: {number} must be a non-negative integer")
+    return TierPolicy(
+        max_entries=raw.get("max_entries", default.max_entries),
+        max_bytes=raw.get("max_bytes", default.max_bytes),
+        allow_tainted=raw.get("allow_tainted", default.allow_tainted),
+        allow_inferred=raw.get("allow_inferred", default.allow_inferred),
+        require_user_present=raw.get("require_user_present",
+                                     default.require_user_present),
+        ttl_days=raw.get("ttl_days", default.ttl_days),
+        deny_content=tuple(str(s).casefold()
+                           for s in raw.get("deny_content", default.deny_content)),
     )

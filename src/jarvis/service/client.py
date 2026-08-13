@@ -265,6 +265,45 @@ class BrokerClient:
         self._call("approve", {"turn_id": turn_id, "args_digest": args_digest,
                                "channel": channel})
 
+    # -- memory ----------------------------------------------------------
+    #
+    # Note what these do not have: any way to write a record's provenance, or
+    # to ask for content without a turn to readmit it into. Both absences are
+    # the same absence as `ingest` having no return value the caller must
+    # carry — the service remembers, the client names.
+
+    def memory_write(self, turn_id: str, key: str, content: str, *,
+                     tier: str = "working",
+                     origin: Origin = Origin.INFERRED) -> dict[str, Any]:
+        return self._call("memory_write", {
+            "turn_id": turn_id, "key": key, "content": content,
+            "tier": tier, "origin": origin.value,
+        })
+
+    def memory_recall(self, turn_id: str, *, key: str | None = None,
+                      contains: str | None = None, tier: str | None = None,
+                      limit: int = 10,
+                      origin: Origin = Origin.INFERRED) -> dict[str, Any]:
+        """Recall against a turn. The turn is not optional and cannot be.
+
+        By the time this returns, any tainted record's provenance has already
+        been readmitted into `turn_id` on the service side. A client cannot
+        receive memory content without the turn it belongs to learning where
+        that content came from.
+        """
+        return self._call("memory_recall", {
+            "turn_id": turn_id, "key": key, "contains": contains,
+            "tier": tier, "limit": limit, "origin": origin.value,
+        })
+
+    def memory_forget(self, turn_id: str, key: str, *,
+                      origin: Origin = Origin.USER_DIRECTED) -> dict[str, Any]:
+        return self._call("memory_forget", {"turn_id": turn_id, "key": key,
+                                            "origin": origin.value})
+
+    def memory_status(self) -> dict[str, Any]:
+        return self._call("memory_status", {})
+
     def add_standing_grant(self, tool: str, *, reason: str,
                            path_prefix: str | None = None,
                            authority: str = "manual") -> str:

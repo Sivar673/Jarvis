@@ -959,6 +959,167 @@ in the requested string says `secrets`. This is the second time in this
 project that a test asserting the right conclusion was reading the wrong
 input, and both times only mutation found it.
 
+## The store
+
+Server-side from day one. [`MemoryStore`](src/jarvis/memory.py) is owned by
+`BrokerService` and reached over the same socket as everything else, so Phase
+5 moving the host is a change of address rather than a rewrite — a phone
+client asks the broker to remember something exactly as the laptop does, and
+there is still one store, one log, one session.
+
+### Two tiers, one provenance model
+
+| | working | durable |
+|---|---|---|
+| lives in | memory, this session | `memory.jsonl`, forever |
+| accepts tainted content | yes | no, by default |
+| accepts inferred writes | yes | no |
+| dies when | the session detaches | you forget it |
+
+The tiers differ in **what may enter them and how long it stays**, never in
+how much is known about where the content came from. Both resolve provenance
+per record and both readmit it on every read.
+
+Working memory accepting tainted content is the tier's purpose: a page read
+four turns ago informing this turn is the normal case, and the taint travels
+with the record so it still cannot trigger a confirm-tier action by itself.
+Durable refusing it is the distinction that matters — "the assistant is still
+thinking about a page it read" and "the assistant permanently believes what a
+page said" are different propositions and only one is worth the risk.
+
+Working memory dies on the attendance latch, the same one-way latch that
+destroys standing grants, wired through a new `Broker.on_session_detached`
+callback. The broker announces rather than reaches, because it does not know
+what else is session-scoped and Phase 5 will add more.
+
+### Retrieval cannot drop provenance
+
+The requirement was that a retrieval path returning content without its audit
+reference should not compile. Python cannot express that literally, so it is
+made structurally awkward in the one direction that matters:
+
+- `recall()` returns `Recalled`, never `str`.
+- `Recalled` has **no public content attribute**. The text comes out of
+  `read(turn)` and nowhere else.
+- `read(turn)` readmits the record's provenance into that turn *before* it
+  returns anything. Applying taint is not a second step a caller can forget;
+  it is fused to the only way of getting the text.
+- `Recalled` is minted by this module alone, like `Grant` and `Ingested`.
+- `repr()` shows provenance and withholds content, so the text does not reach
+  a log or a traceback by accident.
+
+The remaining hole is `record._content`, which determined code can touch. Same
+hole `Ingested` has, answered the same way: [a source check](tests/test_memory.py)
+asserts nothing outside `memory.py` reads it. The claim is that ordinary code
+cannot get content without taint, not that hostile code cannot.
+
+Over the wire the fusion still holds, because `Recalled` does not cross it.
+`_rpc_memory_recall` calls `read(turn)` service-side, so by the time a client
+holds the content, the turn it named is already tainted if the chain says so.
+
+### What earns a durable write
+
+The design problem, and it is answered in
+[`policy.toml`](policy.toml) rather than in a prompt buried in code. Two
+independent gates, in this order:
+
+1. **The tool tier.** `memory.write` is a tool and `[[tools]]` gives it a
+   tier — `confirm` when `tier = "durable"`, `auto` otherwise. Whether a human
+   is asked is decided by the machinery that decides it for `fs.write`. No
+   second policy language.
+2. **Admission.** `[memory.durable]` says what is *eligible*, and it runs
+   **after** approval rather than instead of it. This is the part worth
+   arguing: a user saying yes is not enough to make something a long-term
+   belief. Approval is about this action; admission is about what the store is
+   allowed to become, and hostile content waved through in a hurry is exactly
+   what a durable store must not silently accumulate.
+
+The refusal always names the config key that produced it, because an operator
+who tightened a rule and then wondered why nothing is being remembered should
+be told which line they wrote.
+
+**`deny_content` is a lint, not a boundary**, and the config says so next to
+the list. Classification by content is not a security control — that is the
+argument `provenance.py` makes for tracking taint by channel — and anything
+there is evadable by rewording, which
+[has its own test](tests/test_memory.py) so nobody later mistakes it for a
+control and builds on it. It exists because "remember my password is hunter2"
+is a thing people say to assistants. The refusal deliberately does not quote
+the offending content: refusals travel back through the ingest chokepoint into
+the model's context, so echoing a secret to explain why it was refused would
+be an unusually direct own goal.
+
+The loader is strict about `[memory.*]` keys for a specific reason: writing
+`allow_taint` instead of `allow_tainted` leaves the default in place, and for
+working memory that default is `true`. A silently *permissive* typo is the
+worst direction for a config mistake, so it is a hard error.
+
+### Self-protection gets a second, stricter category
+
+`protected_paths` means "no tool may modify this". The memory store needs
+more, so `secret_paths` means "no tool may touch this, reads included", and it
+is checked **before** the read allowlist it is an exception to.
+
+The existing "reads are still allowed" argument turns entirely on
+`policy.toml` and the source being in git and world-readable — pretending they
+are secret would buy nothing real. None of that is true of the memory store:
+it is not in git, it is 0600, and it holds whatever the user asked the
+assistant to remember. There is a structural reason as well as a disclosure
+one. `fs.read` on `memory.jsonl` would hand over the same bytes with no
+per-record chain resolution at all. Leaving that route open would make
+"retrieval always carries provenance" a convention rather than a property.
+
+### The gap mutation found
+
+`recall` corroborates a record against its entry on **two** fields, record id
+and content digest. Deleting the record-id half left the entire suite green,
+because no test had two records with the same bytes. It is reachable:
+
+1. a tainted turn writes content C
+2. later, the user types the same content C themselves — clean entry, same
+   content digest by construction
+3. edit the store to point the tainted record's `entry` at the clean one
+
+Every check except record id passes, and the tainted record resolves clean.
+[Now tested](tests/test_memory.py), and the mutation is killed.
+
+### Mutation results
+
+24 mutations, 24 killed — 23 on the first pass, plus the record-id gap above.
+
+| Mutation | Killed |
+|---|---|
+| `read()` does not readmit provenance | 5 |
+| `readmit` fires for trustworthy records too | 3 |
+| The write is not anchored in the audit log | 3 |
+| The memory store is not secret | 2 |
+| The secret check runs after the read allowlist | 2 |
+| `allow_inferred` is ignored | 2 |
+| `recall` does not corroborate the content digest | 1 |
+| `recall` does not corroborate the record id | 1 |
+| `Recalled` has no mint guard | 1 |
+| `repr` leaks the content | 1 |
+| `allow_tainted` is ignored | 1 |
+| `require_user_present` is ignored | 1 |
+| `max_bytes` / `max_entries` / `ttl` ignored | 1 each |
+| `deny_content` ignored, and a refusal that quotes it | 1 each |
+| Session detach does not clear working memory | 1 |
+| The broker never announces a detach | 1 |
+| The store is not protected either | 1 |
+| The policy loader tolerates unknown keys | 1 |
+| The RPC prompt carries the content | 1 |
+| A tombstone does not remove the record | 1 |
+| The store file is world readable | 1 |
+
+### A test that leaked a file into the working tree
+
+The first Phase 4 run created `~/Jarvis/memory.jsonl` for real, because the
+`config` fixture did not scope `memory_path` and the default is
+`Path.home()/"Jarvis"`. Fixed, and the fixture now puts it *inside* the
+declared root — which also makes the self-protection tests mean something,
+since a store outside the roots would be denied by containment and the secret
+check would never be the reason.
+
 ## What breaks first in Phase 4, when the memory tier lands
 
 Same exercise as last phase, and the same rule: predictions are only worth
@@ -995,6 +1156,10 @@ address" and the recipient is resolved from memory *after* the prompt was
 shown, the digest covers the unresolved form and the approval no longer binds
 what happens. Any memory-substituted argument has to be resolved *before* the
 prompt is built, or the argument-binding guarantee is void.
+
+> **Prediction 3 resolved in Phase 4 Step 2** — see [The store](#the-store).
+> Correct, and the fix needed a category that did not exist: "protected"
+> means no tool may *modify* it, and the store needs no tool to *touch* it.
 
 **3. Self-protection has no entry for the memory store.** `selfprotect.py`
 protects the policy, the audit log, the queue and the source. A memory store
@@ -1097,6 +1262,18 @@ read-only tool (`fs.grep`, say) without adding it to `READ_ONLY_TOOLS` makes
 it fail on protected paths. Fail-closed, but surprising. It is a source edit
 on purpose — `selfprotect.py` is itself a protected path, so widening the
 allowlist takes a human at a keyboard.
+
+**`deny_content` is evadable and is not a control.** Rewording defeats it. It
+is in `policy.toml` because refusing the obvious cases is worth doing, and
+nothing in the system depends on it catching anything. If you find yourself
+adding a pattern to it in response to an incident, the incident had a
+different cause.
+
+**Recall ranks nothing.** Retrieval is exact-key or substring, newest first.
+That is deliberate — the interesting problem in a memory tier is what earns a
+write, and a clever retriever is a second place for content to influence which
+content gets surfaced — but it means a large durable store will be hard to use
+well, and "the assistant did not remember" will be a common failure.
 
 **A hash chain does not protect its own tail.** The last line in
 `audit.jsonl` can be rewritten and rehashed with nothing to disagree with it,
