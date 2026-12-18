@@ -47,7 +47,7 @@ from jarvis.broker import Broker, ToolRequest
 from jarvis.errors import ApprovalRequired, Denied, KillSwitchEngaged
 from jarvis.llm import LLMError, Message, Provider
 from jarvis.llm.base import ToolCall
-from jarvis.provenance import Channel, TurnContext
+from jarvis.provenance import Channel, TurnContext, digest_args
 from jarvis.rag import KnowledgeIndex
 from jarvis.servers.base import ToolServer
 from jarvis.settings import Settings
@@ -126,6 +126,33 @@ class ToolOutcome:
         return f"[tool {self.name} -> {status}]\n{self.text}\n\n{nudge}"
 
 
+@dataclass(frozen=True)
+class Step:
+    """One thing that happened, streamed to the UI as it happens.
+
+    The 4.5s complaint was never slow code — it was an empty screen. A
+    tool-calling round emits no text at all, so with only token streaming the
+    user watches a spinner for the whole model call and then again for each
+    round after it. Measured: Jarvis-side overhead is ~0ms and first-token is
+    205ms; what was missing was anything to *show* between rounds.
+    """
+
+    kind: str
+    """round_start, tool_start, tool_end, text, done."""
+
+    round: int = 0
+    name: str = ""
+    args: dict[str, Any] = field(default_factory=dict)
+    ok: bool = True
+    detail: str = ""
+    elapsed_ms: float = 0.0
+
+    def to_wire(self) -> dict[str, Any]:
+        return {"kind": self.kind, "round": self.round, "name": self.name,
+                "args": self.args, "ok": self.ok,
+                "detail": self.detail[:2000], "elapsed_ms": round(self.elapsed_ms)}
+
+
 @dataclass
 class AgentTurn:
     """Everything one exchange produced. The UI renders from this."""
@@ -139,6 +166,8 @@ class AgentTurn:
     rounds: int = 0
     tainted: bool = False
     elapsed_ms: float = 0.0
+    stopped_looping: bool = False
+    """True when the loop detector ended the turn rather than the step bound."""
 
 
 class Agent:
@@ -234,9 +263,12 @@ class Agent:
     # -- the loop --------------------------------------------------------
 
     def respond(self, user_text: str, turn: TurnContext, *,
-                on_chunk: Callable[[str], None] | None = None) -> AgentTurn:
+                on_chunk: Callable[[str], None] | None = None,
+                on_step: Callable[["Step"], None] | None = None) -> AgentTurn:
         started = time.perf_counter()
         result = AgentTurn()
+        emit = on_step or (lambda step: None)
+        seen_calls: list[str] = []
 
         knowledge, result.citations = self.retrieve(user_text, turn)
         system = SYSTEM_PROMPT.format(tools=self.tool_catalogue(),
@@ -246,6 +278,7 @@ class Agent:
 
         for round_index in range(MAX_TOOL_ROUNDS):
             result.rounds = round_index + 1
+            emit(Step("round_start", round=result.rounds))
             messages = ([Message("system", system)]
                         + self.history[-MAX_HISTORY_MESSAGES:]
                         + working)
@@ -268,6 +301,13 @@ class Agent:
                     if salvaged is not None:
                         calls = [salvaged]
             visible = TOOL_PATTERN.sub("", text).strip()
+            # Text that *is* a tool call is never prose. A small model that
+            # cannot phrase an answer will emit the call again as bare JSON,
+            # and showing that to the user as the reply is worse than showing
+            # nothing — it looks like the assistant malfunctioned rather than
+            # like it ran out of road.
+            if visible and self._salvage_call(visible) is not None:
+                visible = ""
 
             if not calls:
                 result.reply = visible or text.strip()
@@ -277,8 +317,34 @@ class Agent:
             # One call per round. The prompt asks for one; honouring only the
             # first keeps "wait for the result" true even when a model emits
             # several, instead of running a batch it has not seen results for.
-            outcome = self._run_tool(calls[0], turn)
+            call = calls[0]
+
+            # Loop detection. A small model that has already got what it asked
+            # for will often ask again — llama3.2 answered a successful
+            # fs.read by calling fs.list five more times until the step bound
+            # stopped it. The bound works but costs five model calls and reads
+            # to the user as a hang, so an exact repeat ends the turn instead.
+            signature = f"{call.get('name')}::{digest_args(call.get('args') or {})}"
+            if signature in seen_calls:
+                result.stopped_looping = True
+                emit(Step("tool_end", round=result.rounds,
+                          name=str(call.get("name", "")), ok=False,
+                          detail="repeated an identical call; stopping"))
+                result.reply = visible or self._stalled_reply(
+                    result, f"I asked for {call.get('name')} twice with the "
+                            f"same arguments without making progress")
+                break
+            seen_calls.append(signature)
+
+            emit(Step("tool_start", round=result.rounds,
+                      name=str(call.get("name", "")),
+                      args=call.get("args") or {}))
+            tool_started = time.perf_counter()
+            outcome = self._run_tool(call, turn)
             result.tools.append(outcome)
+            emit(Step("tool_end", round=result.rounds, name=outcome.name,
+                      args=outcome.args, ok=outcome.ok, detail=outcome.text,
+                      elapsed_ms=(time.perf_counter() - tool_started) * 1000))
 
             if outcome.needs_approval:
                 result.pending_approval = outcome
@@ -288,17 +354,42 @@ class Agent:
                 result.halted = True
                 break
 
+            # Bracketed telemetry rather than a sentence. With native tool
+            # calling the model produces no text, so this stands in for its
+            # turn — and when it was phrased as prose ("Calling fs.list.")
+            # the model read it as its own writing and echoed it into the
+            # final reply.
             working.append(Message("assistant", text or
-                                   f"Calling {outcome.name}."))
+                                   f"[called {outcome.name}]"))
             working.append(Message("user", outcome.as_feedback()))
         else:
-            result.reply = (result.reply or
-                            f"Stopped after {MAX_TOOL_ROUNDS} tool rounds "
-                            f"without reaching an answer.")
+            result.reply = result.reply or self._stalled_reply(
+                result, f"I used all {MAX_TOOL_ROUNDS} tool rounds without "
+                        f"reaching an answer")
 
         result.tainted = turn.is_tainted
         result.elapsed_ms = (time.perf_counter() - started) * 1000
+        emit(Step("done", round=result.rounds, ok=not result.error,
+                  detail=result.error, elapsed_ms=result.elapsed_ms))
         return result
+
+    def _stalled_reply(self, result: "AgentTurn", why: str) -> str:
+        """What to say when the model got the information but not the words.
+
+        A small model will often run the right tool and then fail to turn the
+        result into a sentence. Reporting only "I stopped" throws away work
+        the user can plainly use, so the last successful output is handed over
+        verbatim and labelled as raw rather than paraphrased — Jarvis has not
+        understood it, and should not imply that it has.
+        """
+        last_ok = next((t for t in reversed(result.tools) if t.ok), None)
+        if last_ok is None:
+            return f"I stopped: {why}."
+        excerpt = last_ok.text.strip()
+        if len(excerpt) > 1200:
+            excerpt = excerpt[:1200] + "\n…(truncated)"
+        return (f"I stopped: {why}. Here is the raw output of {last_ok.name}, "
+                f"unsummarised:\n\n{excerpt}")
 
     def _stream(self, messages: list[Message],
                 on_chunk: Callable[[str], None] | None

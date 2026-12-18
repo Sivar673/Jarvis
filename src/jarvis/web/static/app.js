@@ -222,6 +222,32 @@ function addToolBlock(parent, tool) {
   parent.appendChild(block);
 }
 
+// Live step telemetry. A tool round produces no tokens, so without this the
+// reply bubble sits empty for the length of a model call and the app reads as
+// hung — which is what the "4.5 second" complaint actually was.
+function stepLine(container, step) {
+  const id = `step-${step.round}-${step.name || "round"}`;
+  let line = container.querySelector(`[data-step="${id}"]`);
+  if (!line) {
+    line = el("div", "tool running");
+    line.dataset.step = id;
+    container.appendChild(line);
+  }
+  if (step.kind === "round_start") {
+    line.textContent = `· thinking (round ${step.round})`;
+  } else if (step.kind === "tool_start") {
+    const args = Object.entries(step.args || {})
+      .map(([k, v]) => `${k}=${String(v).slice(0, 60)}`).join(" ");
+    line.textContent = `▸ ${step.name} ${args}`.trim();
+  } else if (step.kind === "tool_end") {
+    line.classList.remove("running");
+    line.classList.add(step.ok ? "ok" : "failed");
+    const head = `${step.ok ? "✓" : "✗"} ${step.name} · ${step.elapsed_ms}ms`;
+    line.textContent = `${head}\n${(step.detail || "").slice(0, 400)}`;
+  }
+  line.scrollIntoView({ block: "end" });
+}
+
 function showApproval(pending) {
   const panel = $("approval");
   clear(panel);
@@ -256,10 +282,12 @@ function showApproval(pending) {
   panel.appendChild(row);
 }
 
-async function send(text) {
+async function send(text) {  // eslint-disable-line no-unused-vars
   addMessage("user", text);
   const reply = addMessage("assistant", "");
+  const steps = el("div", "steps");
   const meta = el("div", "meta", "thinking…");
+  reply.appendChild(steps);
   reply.appendChild(meta);
 
   const response = await fetch("/api/chat", {
@@ -294,29 +322,35 @@ async function send(text) {
 
       if (kind === "chunk") {
         streamed += payload.text || "";
+        // textContent replaces children, so the step lines and meta have to
+        // be re-attached rather than assumed still present.
         reply.textContent = streamed;
+        reply.appendChild(steps);
         reply.appendChild(meta);
+      } else if (kind === "step") {
+        if (payload.kind !== "done") stepLine(steps, payload);
+        if (payload.kind === "round_start" && !streamed) meta.textContent = "working…";
       } else if (kind === "done") {
-        finishTurn(reply, meta, payload, streamed);
+        finishTurn(reply, meta, payload, streamed, steps);
       }
     }
   }
 }
 
-function finishTurn(reply, meta, payload, streamed) {
+function finishTurn(reply, meta, payload, streamed, steps) {
   if (payload.error) {
     meta.textContent = `error: ${payload.error}`;
     return;
   }
   reply.textContent = payload.reply || streamed || "(no reply)";
+  if (steps) reply.appendChild(steps);
   reply.appendChild(meta);
-
-  (payload.tools || []).forEach((tool) => addToolBlock(reply, tool));
 
   const bits = [];
   if (payload.citations?.length) bits.push(`sources: ${payload.citations.join(", ")}`);
   if (payload.tainted) bits.push("this turn read untrusted content, so changes still need approval");
   if (payload.rounds > 1) bits.push(`${payload.rounds} rounds`);
+  if (payload.stopped_looping) bits.push("stopped: repeated itself");
   bits.push(`${payload.elapsed_ms}ms`);
   meta.textContent = bits.join(" · ");
 

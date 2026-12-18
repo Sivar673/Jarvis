@@ -295,7 +295,8 @@ def build_app(config: PolicyConfig | None = None,
                         turn = state.new_turn()
                         answer = state.agent.respond(
                             request.message, turn,
-                            on_chunk=lambda piece: chunks.put(("chunk", piece)))
+                            on_chunk=lambda piece: chunks.put(("chunk", piece)),
+                            on_step=lambda step: chunks.put(("step", step.to_wire())))
                     result["turn"] = answer
                 except Exception as exc:  # noqa: BLE001 - surface, never hang
                     result["error"] = f"{type(exc).__name__}: {exc}"
@@ -308,7 +309,13 @@ def build_app(config: PolicyConfig | None = None,
                 kind, payload = chunks.get()
                 if kind == "end":
                     break
-                yield f"event: chunk\ndata: {json.dumps({'text': payload})}\n\n"
+                if kind == "step":
+                    # What the model is *doing*, as it does it. A tool round
+                    # emits no tokens, so without these the UI has nothing to
+                    # show for the length of a model call.
+                    yield f"event: step\ndata: {json.dumps(payload)}\n\n"
+                else:
+                    yield f"event: chunk\ndata: {json.dumps({'text': payload})}\n\n"
             worker.join(timeout=5)
 
             answer = result.get("turn")
@@ -323,6 +330,7 @@ def build_app(config: PolicyConfig | None = None,
                     "tools": [{"name": t.name, "ok": t.ok, "text": t.text[:2000],
                                "needs_approval": t.needs_approval}
                               for t in answer.tools],
+                    "stopped_looping": answer.stopped_looping,
                     "pending_approval": (
                         {"prompt": answer.pending_approval.prompt_render,
                          "tool": answer.pending_approval.name}

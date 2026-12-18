@@ -550,3 +550,87 @@ def test_the_service_worker_is_served_from_the_root(client):
 
     source = Path(__file__).resolve().parents[1] / "src/jarvis/web/static/app.js"
     assert 'register("/sw.js"' in source.read_text()
+
+
+# -- step streaming and loop control ---------------------------------------
+
+
+def test_steps_are_emitted_as_the_turn_runs(v1):
+    """The fix for the "4.5 second" complaint. A tool round emits no tokens,
+    so without these the UI has nothing to show for a whole model call."""
+    target = v1["root"] / "notes.md"
+    agent, _ = make_agent(v1, script=[
+        '<tool>{"name":"fs.read","args":{"path":"%s"}}</tool>' % target,
+        "It renews in September."])
+    seen = []
+    agent.respond("when?", turn_for(), on_step=lambda s: seen.append(s))
+
+    kinds = [s.kind for s in seen]
+    assert kinds[0] == "round_start"
+    assert "tool_start" in kinds and "tool_end" in kinds
+    assert kinds[-1] == "done"
+
+    started = next(s for s in seen if s.kind == "tool_start")
+    assert started.name == "fs.read" and started.args["path"] == str(target)
+    ended = next(s for s in seen if s.kind == "tool_end")
+    assert ended.ok and "September" in ended.detail
+    assert ended.elapsed_ms >= 0
+
+
+def test_an_identical_repeated_call_stops_the_turn(v1):
+    """llama3.2 answered a successful fs.read by calling fs.list five more
+    times until the step bound stopped it — six model calls to reach a dead
+    end. An exact repeat now ends the turn at the second one."""
+    target = v1["root"] / "notes.md"
+    repeat = '<tool>{"name":"fs.read","args":{"path":"%s"}}</tool>' % target
+    agent, _ = make_agent(v1, script=[repeat, repeat, repeat, repeat])
+    result = agent.respond("read it", turn_for())
+
+    assert result.stopped_looping
+    assert result.rounds == 2, "the repeat should end it on the second round"
+    assert len(result.tools) == 1, "the repeated call must not run twice"
+
+
+def test_a_stalled_turn_hands_over_what_it_found(v1):
+    """The model had the answer and could not phrase it. Reporting only "I
+    stopped" throws away work the user can plainly read."""
+    target = v1["root"] / "notes.md"
+    repeat = '<tool>{"name":"fs.read","args":{"path":"%s"}}</tool>' % target
+    agent, _ = make_agent(v1, script=[repeat, repeat])
+    result = agent.respond("read it", turn_for())
+
+    assert "September" in result.reply, "the content it found was withheld"
+    assert "unsummarised" in result.reply, "paraphrase must not be implied"
+
+
+def test_a_bare_tool_call_is_never_shown_as_prose(v1):
+    """A small model that cannot phrase an answer re-emits the call as JSON.
+    Showing that as the reply reads as a malfunction."""
+    agent, _ = make_agent(v1, script=['{"name": "fs.list", "parameters": {"path": "/nope"}}'])
+    result = agent.respond("list it", turn_for())
+    assert not result.reply.strip().startswith("{")
+
+
+def test_different_calls_to_the_same_tool_are_not_a_loop(v1):
+    """Loop detection keys on tool *and* arguments. Reading two different
+    files is progress, not repetition."""
+    first, second = v1["root"] / "notes.md", v1["root"] / "other.md"
+    second.write_text("Second file.")
+    agent, _ = make_agent(v1, script=[
+        '<tool>{"name":"fs.read","args":{"path":"%s"}}</tool>' % first,
+        '<tool>{"name":"fs.read","args":{"path":"%s"}}</tool>' % second,
+        "Both read."])
+    result = agent.respond("read both", turn_for())
+    assert not result.stopped_looping
+    assert [t.name for t in result.tools] == ["fs.read", "fs.read"]
+
+
+def test_the_chat_stream_carries_step_frames(client, v1):
+    http, _ = client
+    response = http.post("/api/chat", json={"message": "hello"})
+    assert "event: step" in response.text
+    frames = [json.loads(line[5:].strip())
+              for frame in response.text.split("\n\n") if "event: step" in frame
+              for line in frame.splitlines() if line.startswith("data:")]
+    assert any(f["kind"] == "round_start" for f in frames)
+    assert any(f["kind"] == "done" for f in frames)

@@ -101,3 +101,7 @@ h2 { font-size: 16px; margin: 0 0 6px; }
 @media (min-width: 860px) {
   #composer { position: sticky; padding: 12px 0; border-top: 1px solid var(--line); }
 }
+
+.steps { display: flex; flex-direction: column; gap: 4px; margin-top: 6px; }
+.tool.running { opacity: .75; border-left: 2px solid var(--accent); }
+.tool.ok { border-left: 2px solid var(--ok); }
