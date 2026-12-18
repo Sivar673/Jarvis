@@ -304,3 +304,53 @@ def test_an_overlay_approval_resolution_clears_the_card():
     match = re.search(r"approval_resolved\(event\)\s*\{(.*?)\n  \},", source, re.S)
     assert match, "approval_resolved handler not found"
     assert "pendingApproval = null" in match.group(1)
+
+
+# -- icons ------------------------------------------------------------------
+
+
+def test_every_tauri_icon_is_rgba():
+    """Tauri's codegen rejects truecolour PNGs outright — `icon ... is not
+    RGBA` — and it fails at macro expansion, so the error arrives as "proc
+    macro panicked" with the real reason buried in a help line.
+
+    A regenerated icon set shipped as colour type 2 and broke `cargo check`
+    on *both* platforms. The CI result named only Windows, because the macOS
+    job was still queued, which sent the first diagnosis in the wrong
+    direction entirely.
+    """
+    import struct
+
+    icons = OVERLAY / "src-tauri" / "icons"
+    pngs = sorted(icons.glob("*.png"))
+    assert pngs, "no icons found"
+    for path in pngs:
+        header = path.read_bytes()
+        assert header[:8] == b"\x89PNG\r\n\x1a\n", f"{path.name} is not a PNG"
+        width, height, depth, colour = struct.unpack(">IIBB", header[16:26])
+        assert colour == 6, (
+            f"{path.name} has PNG colour type {colour}; Tauri requires 6 "
+            f"(truecolour with alpha)")
+        assert depth == 8 and width == height
+
+
+def test_the_windows_and_macos_icon_bundles_exist():
+    """`tauri.conf.json` lists both, and a missing one fails the release
+    build rather than the check build — much later, and only on a tag."""
+    icons = OVERLAY / "src-tauri" / "icons"
+    assert (icons / "icon.ico").exists(), "Windows NSIS/MSI needs an .ico"
+    assert (icons / "icon.icns").exists(), "macOS .dmg needs an .icns"
+
+    config = json.loads(CONFIG.read_text())
+    listed = set(config["bundle"]["icon"])
+    for required in ("icons/icon.ico", "icons/icon.icns"):
+        assert required in listed, f"{required} is not in bundle.icon"
+    for entry in listed:
+        assert (OVERLAY / "src-tauri" / entry).exists(), f"{entry} is missing"
+
+
+def test_the_bundle_targets_cover_both_platforms():
+    config = json.loads(CONFIG.read_text())
+    targets = set(config["bundle"]["targets"])
+    assert {"dmg"} <= targets, "no macOS installer target"
+    assert {"nsis", "msi"} <= targets, "no Windows installer targets"
