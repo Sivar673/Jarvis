@@ -53,7 +53,22 @@ jobs:
         run: python -c "import jarvis, jarvis.broker, jarvis.agent, jarvis.web.app; print('imports ok')"
       - name: Test
         id: suite
-        run: pytest -q --tb=no -rf
+        shell: bash
+        run: |
+          set +e
+          pytest -q --tb=short -rf > result.txt 2>&1
+          code=$?
+          cat result.txt
+          if [ $code -ne 0 ]; then
+            # Raw workflow logs need admin rights even on a public repo, but
+            # annotations do not — so the failures are re-emitted as
+            # annotations where anyone (including whoever is debugging this
+            # from another machine) can actually read them.
+            grep -E "^(FAILED|ERROR)" result.txt | head -40 | while IFS= read -r line; do
+              echo "::error title=windows::${line}"
+            done
+          fi
+          exit $code
       - name: Readiness summary
         if: always()
         shell: bash
@@ -107,4 +122,18 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
       - name: cargo check
         working-directory: overlay/src-tauri
-        run: cargo check --locked
+        shell: bash
+        run: |
+          set +e
+          cargo check --locked --message-format=short > out.txt 2>&1
+          code=$?
+          cat out.txt
+          if [ $code -ne 0 ]; then
+            # Same reason as the Python job: annotations are readable without
+            # admin, raw logs are not. `error:` lines and the `help:` line
+            # under a proc-macro panic are where the real reason lives.
+            grep -E "(^error|error\[|^.*error:|help:)" out.txt | head -30 | while IFS= read -r line; do
+              echo "::error title=${{ matrix.os }}::${line}"
+            done
+          fi
+          exit $code

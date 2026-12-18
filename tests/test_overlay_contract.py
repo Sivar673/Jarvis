@@ -334,6 +334,36 @@ def test_every_tauri_icon_is_rgba():
         assert depth == 8 and width == height
 
 
+def test_the_ico_uses_dib_entries_at_small_sizes():
+    """Windows resource embedding — what `tauri-build` does to stamp the icon
+    into the .exe — expects uncompressed BITMAPINFOHEADER entries at the
+    small sizes. PNG-in-ICO is legal per spec and is what macOS tooling
+    emits; it is the kind of thing that previews fine and fails in a linker.
+
+    Not yet confirmed as the cause of the Windows cargo failure — the logs
+    for that need admin rights this checkout does not have. It is the more
+    compatible format either way.
+    """
+    import struct
+
+    data = (OVERLAY / "src-tauri" / "icons" / "icon.ico").read_bytes()
+    _, kind, count = struct.unpack("<HHH", data[:6])
+    assert kind == 1 and count >= 4
+
+    for index in range(count):
+        head = 6 + 16 * index
+        width, _h, _c, _r, _p, bpp, size, offset = struct.unpack(
+            "<BBBBHHII", data[head:head + 16])
+        pixels = width or 256
+        is_png = data[offset:offset + 8] == b"\x89PNG\r\n\x1a\x08"[:8] or \
+            data[offset:offset + 4] == b"\x89PNG"
+        assert bpp == 32, f"{pixels}px entry is not 32-bit"
+        if pixels <= 64:
+            assert not is_png, (
+                f"the {pixels}px entry is PNG-compressed; Windows resource "
+                f"tooling expects an uncompressed DIB below 128px")
+
+
 def test_the_windows_and_macos_icon_bundles_exist():
     """`tauri.conf.json` lists both, and a missing one fails the release
     build rather than the check build — much later, and only on a tag."""
