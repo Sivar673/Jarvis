@@ -11,3 +11,8 @@ HALTED
 
 # Tauri build output
 overlay/src-tauri/target/
+
+# Claude Code's per-machine settings. Not a secret — a permission allowlist —
+# but it carries local absolute paths and is personal to one checkout.
+# Untracked from Phase 5 onward; earlier commits still contain it.
+.claude/settings.local.json
