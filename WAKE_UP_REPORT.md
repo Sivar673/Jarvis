@@ -1,119 +1,192 @@
 # Wake-up report
 
-What was built while you were away, what runs, and what does not.
-
-## The short version
-
-The brief read as greenfield, but this repository already held five phases of
-Jarvis: a permission layer with 473 tests and no assistant behind it. I built
-the assistant on top rather than beside it — see [DECISIONS.md](DECISIONS.md)
-D1 — because losing that layer was the one irreversible option on the table.
-
-**Phase 1 is done and runs end to end. Phases 2 and 3 are built and tested,
-with one item in Phase 2 I could not verify on this machine.**
+What was built overnight, what is proven, and what is not.
 
 ```bash
 .venv/bin/jarvis web          # http://127.0.0.1:8765
 ```
 
-517 tests pass, including 45 new ones that need no API key, no model download
-and no network.
+**614 tests pass.** Everything is committed and pushed to `main` and
+`phase-2`.
 
-## What works
+---
 
-| | |
+## The headline: the latency complaint was misdiagnosed
+
+The brief blamed ~4.5s turns on blocking calls, unstreamed responses and
+heavy per-turn initialisation. I measured all three before touching
+anything:
+
+| Stage | Cost |
 |---|---|
-| **Five LLM providers** | `ollama` (local), `groq`, `gemini`, `openrouter`, and `echo`, which needs nothing and is the default |
-| **Personal knowledge** | txt / Markdown / PDF / source, chunked and indexed locally. TF-IDF by default, Ollama embeddings opt-in. Answers cite `file#chunk` |
-| **Tool use** | `fs.read`, `fs.write`, `fs.list`, `fs.stat`, `shell.run` — every call through the broker, every result through the taint chokepoint |
-| **Onboarding wizard** | Three steps on first launch: model, documents, permissions |
-| **Autonomy toggle** | Widens tiers rather than disabling approval. Scoped, time-boxed, revocable |
-| **Web UI** | Chat with streamed replies, approval dialogs, settings, kill switch |
-| **PWA** | Manifest, service worker, iOS install tags. Verified rendering and full flow at 375×812 |
-| **Landing site** | `website/` — static, no build step, no CDN |
+| Imports (once per process) | 140 ms |
+| Broker + tool servers + index + provider | **0.1 ms combined** |
+| RAG retrieve, cold and warm | 0.0 ms |
+| LLM, text only | **TTFT 205 ms**, incremental, 590 ms total |
 
-Verified by actually running it, not only by tests: the wizard, provider
-selection, document indexing, a streamed reply, the approval round-trip, the
-kill switch, and the whole mobile flow in a 375×812 viewport.
+Streaming already worked and was already inside the brief's own 500 ms
+target. The real cause was **round count plus an empty screen**: a
+tool-calling round emits no tokens at all, so the reply bubble sat blank for
+the length of each model call. Asking llama3.2 to read one file took six
+rounds.
 
-## What I could not verify
+Fixed by streaming *step* events (round start, tool start, tool end with
+per-tool timings) and by detecting loops. Same query: **8.4s and 6 rounds
+before, 2.0s and 2 rounds after.** Caching tool schemas and prompts, which
+the brief asks for, would have saved approximately zero — recorded in
+`IMPLEMENTATION_PLAN.md` so nobody spends a day on it.
 
-**Service worker registration.** The configuration is correct — served from
-`/sw.js` so it can claim root scope, right MIME type, secure context, and the
-script is fetchable from the page. But registration failed in the embedded
-browser I have, and headless Chrome did not resolve the promise either. The
-scope bug I found and fixed was real (`/static/sw.js` can never control `/`),
-so this is better than it was; I just cannot claim it installs offline until
-someone loads it in a normal browser. **Please check this on your phone.**
+---
 
-**Every hosted provider.** Groq, Gemini and OpenRouter are written against
-their documented APIs and refuse cleanly without a key, but none has been
-run against a live endpoint — I have no key and will not use yours. Ollama
-is not installed here either, so its path is unexercised beyond the
-reachability check.
+## What is new
 
-## Two bugs that only running it would find
+**21 tools**, up from 5. All through the broker, the audit chain and the
+ingest chokepoint — none of them a new enforcement path.
 
-**Autonomous mode granted standing on `shell.run`.** The README has said since
-Phase 2 that you must never do this: shell declares no path arguments, so it
-reaches the filesystem without containment or deny-pattern checks. My first
-implementation enumerated every confirm-tier tool and granted them all — one
-click in the wizard would have done it. Now an explicit denylist, with a test.
+| Area | Tools |
+|---|---|
+| Files | `fs.read` `fs.write` `fs.list` `fs.stat` `fs.search` `fs.mkdir` `fs.move` `fs.copy` `fs.patch` `fs.delete` `fs.purge` |
+| Processes & apps | `process.list` `process.inspect` `process.kill` `app.launch` `app.quit` `app.list` |
+| Windows & system | `window.list` `window.focus` `clipboard.read` `clipboard.write` `system.info` `system.notify` `system.open_url` |
+| Shell | `shell.run` |
+| External | `mcp.<server>.<tool>`, discovered at startup |
 
-**Chat kept answering while the kill switch was engaged.** The broker refused
-every tool, so nothing could change, but someone who presses "Stop everything"
-and watches Jarvis keep talking will reasonably conclude the button is broken.
-Chat now refuses too.
+**Autonomy modes.** `SUPERVISED` / `COPILOT` / `AUTONOMOUS`, switched from
+the HUD dropdown. Implemented as *standing grants* rather than a flag the
+broker consults — which means they inherit every property standing grants
+already have, without re-deriving any of it. The one that matters:
+**a tainted turn cannot see them**, so a web page or one of your documents
+cannot spend the allowance in any mode. `autonomy.py` contains no line about
+taint; there is a test asserting the property anyway.
 
-Two more in the index would have corrupted retrieval silently: re-indexing a
-file left its stale chunks in place, and removing a source misaligned every
-surviving chunk with another chunk's vector.
+No mode ever grants `shell.run`.
 
-## What will surprise you
+**Scheduler.** SQLite-backed delayed and recurring tasks. A scheduled task
+runs with no user present, so it **cannot perform a confirm-tier action** —
+it runs read-only tools and queues the rest. The row stores a goal, never
+authority.
 
-**A turn that reads your documents always asks before changing anything**,
-even with autonomy on. Retrieved text is ingested as untrusted, and untrusted
-content can never by itself trigger an action. This is the trust boundary
-working, not failing — "summarise this PDF and act on it" is the canonical
-injection path, and Jarvis cannot tell a file you wrote from one you were
-sent. It is also the sharpest tension in the design: the fix is per-path trust
-marking so your own notes can be declared authored-by-you, and it is not built.
+**MCP bridge.** External servers from `mcp_servers.json`. A discovered tool
+is **inert until you write a tier rule for it** (`default_tier` is `never`);
+`/api/mcp` prints the TOML to paste.
 
-**The pairing token is weaker than what the repo already contains.** Phase 5
-built Ed25519 device enrollment with attended approval and revocation. The
-phone client does not use it — it uses a shared bearer token, because wiring
-the real thing is Phase 5 Step 1's job and I did not want to half-do it. A
-token proves whoever holds the link, not which device, and cannot be revoked
-per device.
+**Stark HUD** across all four surfaces, sharing one token file and one
+`ArcCore` component.
 
-## TODO, in the order I would do them
+---
 
-1. **Wire `identity.py` into the web transport.** Replace the pairing token
-   with per-device keypairs. Everything needed is written and tested.
-2. **Verify the PWA installs** on a real phone.
-3. **Per-path trust marking** for the knowledge index, so your own notes stop
-   forcing a prompt on every action.
-4. **Sandbox `shell.run`.** Still the largest hole, now reachable by a model
-   rather than only by you.
-5. **Markdown rendering in chat.** Replies are plain text, deliberately —
-   rendering model output as markup needs care, and `textContent` was the safe
-   V1 answer.
-6. **Conversation persistence.** History lives in memory and dies with the
-   process. The memory tier from Phase 4 is the natural home.
-7. **Package an installer** for the landing page to link to.
+## How to use the new things
+
+**Switch autonomy mode** from the dropdown in the top bar. It reports what it
+granted *and what it withheld* — a mode that only tells you what it allowed
+is one you cannot reason about.
+
+**Add an MCP server:**
+
+```bash
+cp mcp_servers.example.json ~/Jarvis/mcp_servers.json
+```
+
+Edit it, restart, then `curl -s localhost:8765/api/mcp | jq .rules` and paste
+the output into `policy.toml`. Until you do, the tools exist and refuse.
+
+**macOS permissions.** `window.*`, `app.*` and `system.notify` need
+Automation, and the accessibility work in Phase 1.3 will need Accessibility —
+System Settings → Privacy & Security. The refusal message says so when it
+hits one.
+
+**Cut a release:**
+
+```bash
+git tag v0.4.0 && git push --tags
+```
+
+That builds macOS `.dmg` for both architectures and Windows `.exe` + `.msi`,
+as a draft release.
+
+---
+
+## What CI says, and the bug it caught that I could not have
+
+The matrix was deliberately sequenced *before* the Windows code, so a
+Windows machine reports what breaks instead of me asserting it from a Mac.
+
+| Job | Status |
+|---|---|
+| `python · macos` | **green** |
+| `cargo check · macos` | **green** |
+| `static · js + config` | **green** |
+| `python · windows` | red — the readiness report, expected |
+| `cargo check · windows` | was red; fix pushed, verdict pending |
+
+GitHub's log download needs admin rights that this machine's token does not
+have, and annotations said only "exit code 1". So the workflow now **emits
+its own failures as annotations**, which are public. On its first run that
+surfaced the real error:
+
+```
+src\main.rs:37  error[E0433]: cannot find `unix` in `os`
+```
+
+**The overlay connects to the broker over a Unix domain socket.** My Step 0
+audit checked whether AF_UNIX was on the V1 path, found the Python web app
+builds the Broker in-process, and marked it not-blocking — while the Rust
+overlay sat squarely on it. The audit looked at one of the two languages.
+Now a real `BrokerStream` enum over Unix and TCP, not a stub.
+
+CI also caught, twice, that `pyproject.toml` was missing dependencies the
+code imports — `pip install -e .` produced a package that could not start.
+There is now a test that walks every import and asserts it is declared.
+
+---
+
+## What is NOT done
+
+**Phase 1.3 perception.** `gui.inspect_tree`, `gui.click`, `screen.capture`
+and all of `browser.*` (Playwright) are **not built**. The OS adapter layer
+they plug into is, with macOS and Windows implementations of the application
+and window verbs.
+
+**Windows is unproven.** The adapter is written and has never executed
+anywhere. `safeio`'s dir-fd walk — the TOCTOU-safe file layer every
+filesystem tool depends on — is still POSIX-only, and path containment does
+not handle drive letters, UNC or reserved names. This is the largest
+remaining piece and it is security-critical.
+
+**The Tauri overlay has not been redesigned** into the HUD. The web app, PWA
+and website have.
+
+**No hosted provider has touched a live endpoint.** Groq, Gemini and
+OpenRouter refuse cleanly without a key; none has been run against one.
+
+**The service worker still does not register** in the browsers available
+here. Please check it on a real phone.
+
+---
+
+## Two judgement calls I made for you
+
+**I did not enable `AUTONOMOUS` on your machine.** It is built and tested;
+turning Jarvis loose on your filesystem unattended is yours to decide awake.
+
+**I pulled `llama3.1:8b`** (4.9 GB). llama3.2's 3B is the reason several
+turns stall — it runs the right tool and cannot phrase the result. Switch in
+Settings; `ollama rm llama3.1:8b` if you would rather not keep it. Disk is at
+72%.
+
+---
 
 ## Where things are
 
 ```
-src/jarvis/llm/        providers
-src/jarvis/rag/        documents + index
-src/jarvis/agent.py    the loop
-src/jarvis/settings.py preferences and keys (0600)
-src/jarvis/web/        FastAPI app + PWA
-website/               landing page
-tests/test_v1_app.py   45 smoke tests
-DECISIONS.md           every call I made without asking, and why
+src/jarvis/autonomy.py        the three modes
+src/jarvis/scheduler.py       SQLite tasks
+src/jarvis/mcpclient.py       JSON-RPC to external servers
+src/jarvis/osadapter/         macos.py, windows.py behind one interface
+src/jarvis/servers/fsx.py     search, mkdir, move, copy, patch, delete
+src/jarvis/servers/osctl.py   processes, apps, windows, clipboard, system
+src/jarvis/web/static/hud/    tokens.css, arccore.js, preview.html
+website/                      the launch site
+IMPLEMENTATION_PLAN.md        the audit and the remaining sequence
+DECISIONS.md                  every call made without asking, and why
 ```
-
-Settings live at `~/Jarvis/settings.json`, mode 0600, and hold your API key —
-it is never returned by the API, never logged, and never in an error message.
