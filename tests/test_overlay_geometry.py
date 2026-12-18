@@ -32,12 +32,16 @@ implied, because that is exactly the gap the panel test fell into.
 
 from __future__ import annotations
 
+import contextlib
+import functools
 import html
 import json
 import os
 import re
 import shutil
 import subprocess
+import threading
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -97,6 +101,10 @@ window.__TAURI__ = { core: { invoke: () => {} }, event: { listen: () => {} } };
 """
 
 MEASURE = """
+// A module, because app.js is one now: `handlers` is a module binding, not a
+// global, so it has to be imported rather than picked up off `window`.
+import { handlers } from "./app.js";
+
 function probe(name, args, taint) {
   handlers.approval_pending({ turn_id: "t", prompt: {
     tool: "mail.send", args: args, args_digest: "d", reason: "confirm-tier action",
@@ -127,6 +135,24 @@ document.body.appendChild(pre);
 """
 
 
+@contextlib.contextmanager
+def _serving(folder: Path):
+    """A throwaway http origin for one measurement.
+
+    Modules need one. `http.server` on port 0 takes whatever is free, so
+    parallel test runs do not collide.
+    """
+    handler = functools.partial(SimpleHTTPRequestHandler, directory=str(folder))
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def measure(tmp_path: Path, probes: str) -> list[dict]:
     """Render the real overlay with `probes` and return what it measured."""
     stage = tmp_path / "overlay"
@@ -140,34 +166,57 @@ def measure(tmp_path: Path, probes: str) -> list[dict]:
     page_source = (OVERLAY / "index.html").read_text()
     assets = re.findall(r'(?:src|href)="([^"]+)"', page_source)
     assert "tokens.css" in assets, "index.html no longer links the token file"
-    for name in assets:
+
+    # ...and whatever those modules import. app.js reaches arccore.js through
+    # an ES `import`, which no amount of reading the HTML will reveal: the
+    # first version of this copied only the tags and the stage was missing
+    # arccore.js, so every script died on a 404 and the harness measured
+    # nothing. Following the graph is the only way the list stays right.
+    pending, seen = list(assets), set()
+    while pending:
+        name = pending.pop()
+        if name in seen:
+            continue
+        seen.add(name)
         source = OVERLAY / name
-        assert source.exists(), f"index.html links {name}, which does not exist"
+        assert source.exists(), f"the overlay references {name}, which is missing"
         shutil.copy(source, stage / name)
+        if name.endswith(".js"):
+            for imported in re.findall(r'from\s+"\./([^"]+)"', source.read_text()):
+                pending.append(imported)
+    assert "arccore.js" in seen, (
+        "the overlay no longer pulls in the shared ArcCore component")
     (stage / "driver.js").write_text(DRIVER)
     (stage / "measure.js").write_text(MEASURE.replace("__PROBES__", probes))
 
+    # Served over http, not file://, since app.js became an ES module when
+    # ArcCore arrived: Chrome refuses a module from a file:// origin with a
+    # CORS error, and the harness just silently measured nothing. A real
+    # origin is also what Tauri gives the page, so the CSP below is left in
+    # place and genuinely exercised rather than stripped out.
     page = (OVERLAY / "index.html").read_text()
-    # The CSP forbids everything not same-origin; over file:// that also blocks
-    # the local scripts in some Chrome versions, and it is not what is under
-    # test here — test_overlay_contract asserts the shipping page has it.
-    page = re.sub(r"<meta http-equiv=\"Content-Security-Policy\".*?/>", "", page,
-                  flags=re.S)
     page = page.replace('<script src="display.js"></script>',
                         '<script src="driver.js"></script>\n'
                         '<script src="display.js"></script>')
-    page = page.replace('<script src="app.js"></script>',
-                        '<script src="app.js"></script>\n'
-                        '<script src="measure.js"></script>')
+    # Appended after app.js's own tag, whatever that tag looks like. Matching
+    # the literal string broke silently the moment app.js became a module:
+    # measure.js was simply never added to the page, the harness measured
+    # nothing, and the failure named Chrome's display warnings instead.
+    app_tag = re.search(r'<script[^>]*src="app\.js"[^>]*></script>', page)
+    assert app_tag, "index.html no longer loads app.js in a recognisable way"
+    page = page.replace(
+        app_tag.group(0),
+        app_tag.group(0) + '\n<script type="module" src="measure.js"></script>')
     (stage / "harness.html").write_text(page)
 
-    result = subprocess.run(
-        [CHROME, "--headless", "--disable-gpu", "--no-first-run",
-         f"--window-size={VIEWPORT[0]},{VIEWPORT[1]}",
-         "--virtual-time-budget=4000", "--dump-dom",
-         f"file://{stage / 'harness.html'}"],
-        capture_output=True, text=True, timeout=120,
-    )
+    with _serving(stage) as origin:
+        result = subprocess.run(
+            [CHROME, "--headless", "--disable-gpu", "--no-first-run",
+             f"--window-size={VIEWPORT[0]},{VIEWPORT[1]}",
+             "--virtual-time-budget=4000", "--dump-dom",
+             f"{origin}/harness.html"],
+            capture_output=True, text=True, timeout=120,
+        )
     match = re.search(r'<pre id="result">(.*?)</pre>', result.stdout, re.S)
     assert match, (
         "the harness produced no measurement — the overlay's scripts did not "

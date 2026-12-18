@@ -95,6 +95,22 @@ html, body { height: 100%; }
   border-left: var(--hairline) solid var(--arc);
 }
 
+/* The ring is out of flow, and it has to be. As an ordinary flex child it
+   took 64px of a 320-point window and squeezed the approval card from 140px
+   to 57px — far enough that the Approve button went off screen again. The
+   geometry tests caught it immediately, which is the second time this week
+   they have caught something decorative crowding out the thing the user
+   actually has to read.
+
+   Inset from the corner so it does not sit on the reticle bracket.    KEEP */
+#overlay > #core-mount {
+  position: absolute;                                      /* KEEP */
+  top: 11px; right: 13px;
+  width: 34px; height: 34px;
+  pointer-events: none;      /* a non-activating panel swallows no clicks */
+  opacity: 0.9;
+}
+
 #overlay.hidden { display: none; }      /* KEEP — app.js toggles this */
 
 /* The technical grid sits behind the content and must never take a click:

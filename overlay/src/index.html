@@ -17,6 +17,7 @@
   <body>
     <div id="overlay">
       <div class="hud-grid"></div>
+      <div id="core-mount" class="core-mount"></div>
       <div id="status" class="hud-label"></div>
       <div id="transcript"></div>
       <div id="activity"></div>
@@ -24,6 +25,9 @@
       <div id="cost" class="hud-num"></div>
     </div>
     <script src="display.js"></script>
-    <script src="app.js"></script>
+    <!-- A module, like the web app and the website: ArcCore is an ES module
+         and this is the third surface to use it. `script-src 'self'` permits
+         it; a module from the bundle is still same-origin. -->
+    <script type="module" src="app.js"></script>
   </body>
 </html>

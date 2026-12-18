@@ -19,6 +19,8 @@
 // blunt check and it is the right one: this is a rule about a whole file, and
 // a reviewer will not notice the one line that breaks it.
 
+import { ArcCore } from "./arccore.js";
+
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 
@@ -90,10 +92,31 @@ function renderArgs(container, args) {
 
 // -- event handling ------------------------------------------------------
 
-const handlers = {
+let core = null;
+
+/** The ring and the status line move together or they lie to each other.
+ *
+ * Six states, the same six the web app and the website use, from the same
+ * `arccore.js`. The overlay was the one surface still without it: it had the
+ * HUD palette and the tokens but not the component they exist for, so the
+ * panel showed Jarvis's state only as a word.
+ *
+ * `setState` is a no-op for an unknown name, so a typo here dims the ring
+ * rather than throwing inside an event handler and killing the renderer.
+ */
+function setState(state, words) {
+  if (core) core.setState(state);
+  els.status.textContent = words;
+}
+
+// Exported so the geometry harness can drive the real handlers rather than
+// a copy of them. app.js became a module when ArcCore arrived, and a
+// module's top-level bindings are not globals: without this the harness
+// would have to reimplement the rendering it exists to measure.
+export const handlers = {
   wake_requested() {
     show();
-    els.status.textContent = "listening";
+    setState("LISTENING", "listening");
   },
 
   turn_started(event) {
@@ -103,12 +126,13 @@ const handlers = {
     clear(els.approval);
     els.transcript.textContent = "";
     els.cost.textContent = "";
-    els.status.textContent =
-      event.trigger === "hotkey" ? "listening (hotkey)" : "listening";
+    setState("LISTENING",
+             event.trigger === "hotkey" ? "listening (hotkey)" : "listening");
     show();
   },
 
   transcript(event) {
+    if (event.final) setState("THINKING", "thinking");
     els.transcript.textContent = event.text || "";
     els.transcript.classList.toggle("partial", !event.final);
   },
@@ -122,6 +146,7 @@ const handlers = {
     row.appendChild(args);
     row.dataset.tool = event.tool;
     els.activity.appendChild(row);
+    setState("EXECUTING", event.tool);
   },
 
   tool_result(event) {
@@ -205,13 +230,13 @@ const handlers = {
       invoke("approve", { args: pendingApproval });
       pendingApproval = null;
       clear(els.approval);
-      els.status.textContent = "approved";
+      setState("EXECUTING", "approved");
     });
     const no = el("button", "reject", "Cancel");
     no.addEventListener("click", () => {
       pendingApproval = null;
       clear(els.approval);
-      els.status.textContent = "cancelled";
+      setState("IDLE", "cancelled");
     });
     buttons.appendChild(yes);
     buttons.appendChild(no);
@@ -219,13 +244,14 @@ const handlers = {
 
     els.approval.appendChild(card);
     cancelDismiss();
+    setState("AWAITING_APPROVAL", "waiting for you");
     show();
   },
 
   approval_resolved(event) {
     pendingApproval = null;
     clear(els.approval);
-    els.status.textContent = `${event.outcome} by ${event.channel}`;
+    setState("EXECUTING", `${event.outcome} by ${event.channel}`);
   },
 
   cost(event) {
@@ -240,18 +266,21 @@ const handlers = {
   },
 
   turn_finished() {
-    els.status.textContent = "done";
+    setState("IDLE", "done");
     scheduleDismiss(2500);
   },
 
   halted(event) {
-    els.status.textContent = "halted";
+    setState("KILL_SWITCH", "halted");
     clear(els.approval);
     clear(els.activity);
     els.transcript.textContent = event.reason || "All tool access revoked.";
     cancelDismiss();
   },
 };
+
+const mount = document.getElementById("core-mount");
+if (mount) core = new ArcCore(mount, { size: 34, state: "IDLE" });
 
 listen("broker-event", ({ payload }) => {
   const event = Array.isArray(payload) ? payload[0] : payload;
@@ -260,7 +289,7 @@ listen("broker-event", ({ payload }) => {
 });
 
 listen("broker-disconnected", () => {
-  els.status.textContent = "broker disconnected";
+  setState("KILL_SWITCH", "broker disconnected");
   cancelDismiss();
 });
 
