@@ -5,6 +5,7 @@
     "auto_tier_ceiling": "auto",
     "enabled": false,
     "max_actions": 25,
+    "mode": "supervised",
     "path_prefix": "",
     "ttl_minutes": 60
   },

@@ -35,6 +35,22 @@ function authHeaders(extra) {
   return headers;
 }
 
+import { ArcCore } from "/static/hud/arccore.js";
+
+let core = null;
+
+/** The Arc Core's state is derived from what the backend reports, never set
+ *  independently — two sources for "what is Jarvis doing" is how a ring ends
+ *  up spinning next to an idle machine. */
+function setCoreState(state, label) {
+  if (core) core.setState(state);
+  const node = $("core-state");
+  if (node) {
+    node.textContent = "";
+    node.appendChild(document.createTextNode(label || state.replace(/_/g, " ")));
+  }
+}
+
 const api = {
   async get(path) {
     const response = await fetch(path, { headers: authHeaders() });
@@ -75,18 +91,25 @@ let state = { status: null, chosenProvider: null, providers: [] };
 function paintBar() {
   const provider = state.status?.provider;
   const pill = $("provider-pill");
-  pill.textContent = provider ? `${provider.name}${provider.ready ? "" : " · not ready"}` : "…";
-  pill.className = "pill " + (provider?.ready ? "ok" : "bad");
+  clear(pill);
+  pill.appendChild(document.createTextNode("CORE"));
+  const sep = el("span", "sep", "//");
+  pill.appendChild(sep);
+  pill.appendChild(el("em", null, provider ? provider.name : "…"));
+  pill.dataset.state = provider?.ready ? "ok" : "bad";
 
-  const autonomy = state.status?.autonomy;
-  const autoPill = $("autonomy-pill");
-  autoPill.textContent = autonomy?.enabled
-    ? `autonomous · ${autonomy.live_grants} grant(s)`
-    : "asks before executing";
-  autoPill.className = "pill " + (autonomy?.enabled ? "bad" : "ok");
+  const mode = state.status?.autonomy?.mode || "supervised";
+  const select = $("mode-select");
+  if (select && select.value !== mode) select.value = mode;
+  if (select) select.dataset.mode = mode;
 
   const halted = (state.status?.killswitch || "").toLowerCase().includes("engaged");
-  $("halt-btn").textContent = halted ? "Release stop" : "Stop everything";
+  $("halt-btn").textContent = halted ? "RESUME" : "KILL";
+  if (halted) setCoreState("KILL_SWITCH", "SYS.BROKER // HALTED");
+  // The web client has no local pending-approval variable — that one lives
+  // in the overlay. Here the server is the source of truth, which is also
+  // the right answer: a second device may have answered the prompt.
+  else if (!state.status?.pending_approval) setCoreState("IDLE", "SYS.BROKER // ARMED");
 }
 
 async function refresh() {
@@ -249,6 +272,7 @@ function stepLine(container, step) {
 }
 
 function showApproval(pending) {
+  setCoreState("AWAITING_APPROVAL", "GATE // AWAITING YOU");
   const panel = $("approval");
   clear(panel);
   panel.classList.remove("hidden");
@@ -257,8 +281,9 @@ function showApproval(pending) {
   // arguments, and those came from the model.
   panel.appendChild(el("pre", null, pending.prompt));
   const row = el("div", "row");
-  const yes = el("button", "primary", "Approve");
-  const no = el("button", "ghost", "Cancel");
+  const yes = el("button", "hud-button", "APPROVE");
+  yes.dataset.kind = "approve";
+  const no = el("button", "hud-button", "DENY");
   yes.addEventListener("click", async () => {
     yes.disabled = no.disabled = true;
     try {
@@ -329,7 +354,14 @@ async function send(text) {  // eslint-disable-line no-unused-vars
         reply.appendChild(meta);
       } else if (kind === "step") {
         if (payload.kind !== "done") stepLine(steps, payload);
-        if (payload.kind === "round_start" && !streamed) meta.textContent = "working…";
+        if (payload.kind === "round_start") {
+          setCoreState("THINKING", `EXEC // ROUND ${payload.round}`);
+          if (!streamed) meta.textContent = "working…";
+        } else if (payload.kind === "tool_start") {
+          setCoreState("EXECUTING", `EXEC // ${payload.name}`);
+        } else if (payload.kind === "tool_end") {
+          if (core) core.pulse();
+        }
       } else if (kind === "done") {
         finishTurn(reply, meta, payload, streamed, steps);
       }
@@ -354,8 +386,15 @@ function finishTurn(reply, meta, payload, streamed, steps) {
   bits.push(`${payload.elapsed_ms}ms`);
   meta.textContent = bits.join(" · ");
 
+  if (payload.elapsed_ms) {
+    const lat = $("latency-pill");
+    if (lat) { clear(lat); lat.appendChild(document.createTextNode("LAT"));
+               lat.appendChild(el("span", "sep", "//"));
+               lat.appendChild(el("em", "hud-num", `${payload.elapsed_ms}ms`)); }
+  }
   if (payload.halted) addMessage("system", "Stopped — the kill switch is engaged.");
   if (payload.pending_approval) showApproval(payload.pending_approval);
+  else setCoreState("IDLE", "SYS.BROKER // ARMED");
 }
 
 $("composer").addEventListener("submit", async (event) => {
@@ -405,13 +444,13 @@ $("settings-btn").addEventListener("click", async () => {
   body.appendChild(summary);
 
   const row = el("div", "row");
-  const toggle = el("button", status.autonomy.enabled ? "danger" : "primary",
+  const toggle = el("button", "hud-button",
     status.autonomy.enabled ? "Turn autonomous mode off" : "Turn autonomous mode on");
   toggle.addEventListener("click", async () => {
     await api.post("/api/autonomy", { enabled: !status.autonomy.enabled, ttl_minutes: 60 });
     $("settings-btn").click();
   });
-  const rerun = el("button", "ghost", "Run the setup wizard again");
+  const rerun = el("button", "hud-button", "Run the setup wizard again");
   rerun.addEventListener("click", async () => {
     await api.post("/api/settings", { onboarded: false });
     location.reload();
@@ -429,6 +468,26 @@ $("close-settings").addEventListener("click", () => {
   $("settings").classList.add("hidden");
   $("chat").classList.remove("hidden");
 });
+
+const modeSelect = $("mode-select");
+if (modeSelect) {
+  modeSelect.addEventListener("change", async (event) => {
+    const mode = event.target.value;
+    try {
+      const report = await api.post("/api/mode", { mode, ttl_minutes: 60 });
+      await refresh();
+      const withheld = (report.withheld || []).join(", ");
+      addMessage("system",
+        `Mode: ${mode.toUpperCase()}. Running unprompted: ` +
+        `${(report.granted || []).join(", ") || "nothing"}.` +
+        (withheld ? ` Still asks: ${withheld}.` : "") +
+        " Anything that reads a web page or your documents still asks.");
+    } catch (error) {
+      addMessage("system", `Could not change mode: ${error.message || error}`);
+      await refresh();
+    }
+  });
+}
 
 $("halt-btn").addEventListener("click", async () => {
   const halted = (state.status?.killswitch || "").toLowerCase().includes("engaged");
@@ -453,6 +512,8 @@ if ("serviceWorker" in navigator) {
 
 (async function boot() {
   try {
+    const mount = $("core-mount");
+    if (mount) core = new ArcCore(mount, { size: 150, state: "IDLE" });
     const status = await refresh();
     if (status.settings.onboarded) {
       $("chat").classList.remove("hidden");

@@ -18,17 +18,23 @@
     <link rel="apple-touch-icon" href="/static/icons/icon-180.png" />
     <link rel="icon" href="/static/icons/icon-192.png" />
 
+    <link rel="stylesheet" href="/static/hud/tokens.css" />
     <link rel="stylesheet" href="/static/style.css" />
   </head>
   <body>
     <div id="app">
       <header id="bar">
-        <span id="brand">Jarvis</span>
-        <span id="provider-pill" class="pill">…</span>
-        <span id="autonomy-pill" class="pill">…</span>
+        <span id="brand">J.A.R.V.I.S<span class="sep">//</span><span id="brand-sub">LOCAL CORE</span></span>
         <span class="spacer"></span>
-        <button id="settings-btn" class="ghost">Settings</button>
-        <button id="halt-btn" class="danger">Stop everything</button>
+        <span class="hud-label" id="provider-pill">CORE<span class="sep">//</span><em>…</em></span>
+        <span class="hud-label" id="latency-pill">LAT<span class="sep">//</span><em class="hud-num">—</em></span>
+        <select id="mode-select" class="hud-select" title="Autonomy mode">
+          <option value="supervised">SUPERVISED</option>
+          <option value="copilot">COPILOT</option>
+          <option value="autonomous">AUTONOMOUS</option>
+        </select>
+        <button id="settings-btn" class="hud-button">SYS</button>
+        <button id="halt-btn" class="hud-button" data-kind="danger">KILL</button>
       </header>
 
       <!-- Onboarding. Shown until settings.onboarded is true. -->
@@ -50,7 +56,7 @@
               <input id="model-name" type="text" placeholder="leave blank for the default" />
             </label>
             <div class="row">
-              <button id="save-provider" class="primary">Use this model</button>
+              <button id="save-provider" class="hud-button" data-kind="primary">Use this model</button>
               <span id="provider-status" class="sub"></span>
             </div>
           </li>
@@ -66,8 +72,8 @@
               <input id="knowledge-path" type="text" placeholder="~/Documents/notes" />
             </label>
             <div class="row">
-              <button id="add-knowledge" class="primary">Index it</button>
-              <button id="skip-knowledge" class="ghost">Skip for now</button>
+              <button id="add-knowledge" class="hud-button" data-kind="primary">Index it</button>
+              <button id="skip-knowledge" class="hud-button">Skip for now</button>
               <span id="knowledge-status" class="sub"></span>
             </div>
             <div id="knowledge-list" class="list"></div>
@@ -94,7 +100,7 @@
               </label>
             </div>
             <div class="row">
-              <button id="finish" class="primary">Start using Jarvis</button>
+              <button id="finish" class="hud-button" data-kind="primary">Start using Jarvis</button>
             </div>
           </li>
         </ol>
@@ -102,11 +108,15 @@
 
       <!-- Chat -->
       <section id="chat" class="hidden">
+        <div id="core-stage">
+          <div id="core-mount"></div>
+          <div class="hud-label" id="core-state">SYS.BROKER<span class="sep">//</span>ARMED</div>
+        </div>
         <div id="messages"></div>
         <div id="approval" class="hidden"></div>
         <form id="composer">
           <textarea id="input" rows="1" placeholder="Ask Jarvis…" autocomplete="off"></textarea>
-          <button id="send" class="primary" type="submit">Send</button>
+          <button id="send" class="hud-button" data-kind="primary" type="submit">Send</button>
         </form>
       </section>
 
@@ -115,10 +125,10 @@
         <h2>Settings</h2>
         <div id="settings-body"></div>
         <div class="row">
-          <button id="close-settings" class="ghost">Back to chat</button>
+          <button id="close-settings" class="hud-button">Back to chat</button>
         </div>
       </section>
     </div>
-    <script src="/static/app.js"></script>
+    <script type="module" src="/static/app.js"></script>
   </body>
 </html>
