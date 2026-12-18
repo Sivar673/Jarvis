@@ -45,10 +45,23 @@ body {
   user-select: none;
 }
 
+/* The window is a fixed 460x320 points (tauri.conf.json) and the content does
+   not get to argue with it. Without a height bound the page simply grew past
+   the window and macOS clipped it: a real approval rendered with its arguments
+   cut off at the bottom edge and the Approve button entirely outside the
+   window, which is an approval nobody can give. The geometry tests did not see
+   it because they render at 420x900 -- nearly three times the real height.
+   `#activity` is the only part allowed to shrink and scroll, so the approval
+   card, its taint warning and its buttons are always whole.      KEEP */
+html, body { height: 100%; }
+
 #overlay {
   position: relative;
   margin: 8px;
   padding: 14px 16px;
+  box-sizing: border-box;                                        /* KEEP */
+  display: flex; flex-direction: column;                         /* KEEP */
+  max-height: calc(100% - 16px);                                 /* KEEP */
   background: var(--glass);
   border: var(--hairline) solid var(--line);
   border-radius: var(--radius);
@@ -89,6 +102,13 @@ body {
    pointer event would make it one. */
 #overlay > .hud-grid { z-index: 0; }
 #overlay > :not(.hud-grid) { position: relative; z-index: 1; }
+
+/* Only the activity log gives way. Everything else keeps its height, so a
+   pending approval can never be the thing that gets pushed out.       KEEP */
+#activity { flex: 1 1 0; min-height: 0; overflow-y: auto; }      /* KEEP */
+#approval { flex: 0 1 auto; min-height: 0;                       /* KEEP */
+            display: flex; flex-direction: column; }             /* KEEP */
+#status, #transcript, #cost { flex: 0 0 auto; }                  /* KEEP */
 
 #status { margin-bottom: 6px; }
 #transcript { font-size: 15px; min-height: 1.4em; color: var(--text); }
@@ -172,7 +192,17 @@ body {
   background: rgba(255, 176, 32, 0.10);
   border: var(--hairline) solid rgba(255, 176, 32, 0.45);
   display: flex; flex-direction: column;                   /* KEEP */
-  max-height: 70vh; min-height: 0;                         /* KEEP */
+  /* Bounded by the space actually left, not by a share of the window. A
+     70vh cap looks equivalent and is not: the status line, the transcript and
+     the activity log sit above the card, so on the real 320-point window a
+     card that was comfortably under 70vh still ended with its buttons past the
+     bottom edge. Being under a cap is not the same as fitting.
+
+     A percentage cannot do it either: `max-height: 100%` needs a parent with
+     a definite height, and `#approval` is content-sized. So the card simply
+     fills `#approval`, which is the flex item allowed to shrink, and the
+     scroll region inside it absorbs the difference.                   KEEP */
+  flex: 1 1 auto; min-height: 0; min-height: 0;                         /* KEEP */
   position: relative;
 }
 .approval-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; }  /* KEEP */
@@ -189,8 +219,21 @@ body {
   background: rgba(255, 59, 78, 0.12);
   border-left: 2px solid var(--crimson);
   font-size: 12px;
-  flex: 0 0 auto;                                          /* KEEP */
+  /* The block yields, but only its list of sources. It used to be rigid at
+     `flex: 0 0 auto`, which on the real 320-point window meant five sources
+     and a heading came to 129px of a 140px card: the scroll region collapsed
+     to nothing and the buttons were pushed clean out of the window. Approve
+     was unreachable.
+
+     `.taint-head` keeps the old rigidity, because "this turn is tainted" is
+     the one line that must never need scrolling to reach. Only the sources
+     below it scroll, and scrolling a list is not hiding it.         KEEP */
+  flex: 0 1 auto; min-height: 0;                           /* KEEP */
+  display: flex; flex-direction: column;                   /* KEEP */
 }
+.taint-head { flex: 0 0 auto; }                            /* KEEP */
+.taint-sources { flex: 1 1 auto; min-height: 0;            /* KEEP */
+                 overflow-y: auto; }                       /* KEEP */
 .taint-head { color: var(--crimson); font-family: var(--font-hud);
               letter-spacing: 0.04em; }
 .taint-source { color: var(--text-dim); word-break: break-all;

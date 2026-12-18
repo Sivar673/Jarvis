@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The overlay's whole IPC surface: listen for broker events, and nothing else. Tauri v2 denies every command that no capability grants, and this project had no capabilities directory at all, so `listen` was refused with `Command plugin:event|listen not allowed by ACL` and the renderer died on its first statement. Only `core:event:allow-listen` is granted: the renderer listens and never emits, so `allow-emit` would hand a compromised webview a way to forge events at the Rust half. `allow-unlisten` is not granted either, because nothing ever unlistens -- the two subscriptions live as long as the process. The overlay's own commands (approve, dismiss, present) are app commands registered through generate_handler! and are not part of the plugin ACL; `approve` is safe to expose because it names a prompt by digest and cannot invent one.",
+  "windows": ["overlay"],
+  "permissions": ["core:event:allow-listen"]
+}

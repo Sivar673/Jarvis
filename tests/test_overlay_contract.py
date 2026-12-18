@@ -216,6 +216,98 @@ def test_dismissal_has_all_three_routes():
     )
 
 
+def test_the_renderer_can_reach_the_tauri_api_it_destructures():
+    """app.js reads `window.__TAURI__` at module scope, so it must exist.
+
+    `withGlobalTauri` defaults to **false** in Tauri v2. With it unset, the
+    very first statements of app.js —
+
+        const { invoke } = window.__TAURI__.core;
+        const { listen } = window.__TAURI__.event;
+
+    — throw `TypeError: Cannot read properties of undefined`, at module load,
+    before a single event handler is registered. The renderer does not degrade;
+    it never runs at all. No event is ever handled, no approval card is ever
+    built, and the Approve button never exists to be clicked.
+
+    This is how it was found: the panel was finally put on screen by hand and
+    was completely empty. Nothing in this file could see it, because every
+    check here reads the *source* — and the source was correct. What was wrong
+    was a default in a config file the source never mentions.
+
+    So the check has to be the join: if app.js reaches for the global, the
+    config must publish it.
+    """
+    source = APP_JS.read_text()
+    if "window.__TAURI__" not in source:
+        pytest.skip("app.js no longer uses the global Tauri API")
+
+    conf = json.loads(CONFIG.read_text())
+    assert conf.get("app", {}).get("withGlobalTauri") is True, (
+        "app.js destructures window.__TAURI__ at module scope, but "
+        "withGlobalTauri is not enabled, so the global is undefined and the "
+        "whole renderer dies on its first line"
+    )
+
+
+def test_showing_the_overlay_actually_puts_a_window_on_screen():
+    """The renderer must be able to reveal the native window, not just a class.
+
+    This was a real defect, found by building the overlay and watching a
+    complete approval card — arguments, taint warning and all — render into a
+    window that `CGWindowListCopyWindowInfo` reported as `onscreen=None`. The
+    user was never told they were being asked.
+
+    The cause: the window is created `visible: false`, and `window.show()`
+    existed in exactly one place, the global-shortcut handler. So the panel
+    could only ever be revealed by the user pressing the hotkey. `show()` in
+    app.js is called by `wake_requested`, `turn_started` *and*
+    `approval_pending`, and all three could do was remove a CSS class.
+
+    It is the same shape as the defect the README's approval-channel section
+    already records — the non-activating panel test passed for weeks while the
+    overlay ate keystrokes "because the code tried". Every static check here
+    passed too: the renderer *did* call `show()`. Nothing asserted that a
+    window arrived.
+
+    This is still a source check and still cannot see a pixel. What it can do
+    is insist the two halves are connected, which is the half that was missing.
+    """
+    source = APP_JS.read_text()
+    match = re.search(r"function show\(\)\s*\{(.*?)\n\}", source, re.S)
+    assert match, "show() not found in app.js"
+    body = match.group(1)
+    assert 'invoke("present")' in body, (
+        "show() removes a CSS class but never asks the native window to "
+        "appear, so an approval renders into a hidden window"
+    )
+
+    rust = code_only(MAIN_RS.read_text())
+    assert "fn present(" in rust, "no `present` command for show() to invoke"
+    assert "window.show()" in rust
+
+
+def test_every_command_the_renderer_invokes_is_registered():
+    """A command JS calls and Rust does not register fails silently.
+
+    `invoke` returns a rejected promise and app.js does not await it, so a
+    missing command is invisible at runtime — which is exactly how a renderer
+    can spend months believing it is showing a window.
+    """
+    renderer = set(re.findall(r'invoke\("([a-z_]+)"', APP_JS.read_text()))
+    assert renderer, "app.js invokes nothing; this test is measuring nothing"
+
+    rust = code_only(MAIN_RS.read_text())
+    handler = re.search(r"generate_handler!\[([^\]]*)\]", rust)
+    assert handler, "no generate_handler! in main.rs"
+    registered = {name.strip() for name in handler.group(1).split(",")
+                  if name.strip()}
+
+    assert renderer <= registered, (
+        f"app.js invokes {sorted(renderer - registered)}, which main.rs does "
+        f"not register")
+
+
 def test_an_approval_is_never_auto_dismissed():
     """The question must not vanish while it is being read."""
     source = APP_JS.read_text()

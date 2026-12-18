@@ -53,7 +53,26 @@ CHROME_CANDIDATES = [
     shutil.which("chromium-browser") or "",
 ]
 
-VIEWPORT = (420, 900)
+def _window_size() -> tuple[int, int]:
+    """The size the overlay is actually given, read from tauri.conf.json.
+
+    It was hardcoded at (420, 900) while the real window is 460x320 -- nearly
+    three times shorter. Every assertion below is about whether something fits,
+    so measuring a viewport the application never uses meant
+    `test_no_pathological_argument_pushes_the_buttons_off_screen` passed while
+    a real approval rendered with its Approve button outside the window. An
+    approval nobody can reach is worse than no approval at all.
+
+    Read, not copied, so the two cannot drift again: change the window in the
+    config and these tests change with it.
+    """
+    conf = json.loads(
+        (OVERLAY.parent / "src-tauri" / "tauri.conf.json").read_text())
+    window = conf["app"]["windows"][0]
+    return int(window["width"]), int(window["height"])
+
+
+VIEWPORT = _window_size()
 
 
 def find_chrome() -> str | None:
@@ -112,8 +131,19 @@ def measure(tmp_path: Path, probes: str) -> list[dict]:
     """Render the real overlay with `probes` and return what it measured."""
     stage = tmp_path / "overlay"
     stage.mkdir(exist_ok=True)
-    for name in ("style.css", "app.js", "display.js"):
-        shutil.copy(OVERLAY / name, stage / name)
+    # Every asset the page links, taken from the page rather than listed here.
+    # The list used to be ("style.css", "app.js", "display.js"), so when
+    # tokens.css arrived with the HUD restyle the harness quietly rendered
+    # without it: every custom property fell back to its initial value and the
+    # geometry being measured was not the geometry that ships. A hardcoded
+    # list of a page's assets is wrong the moment the page gains one.
+    page_source = (OVERLAY / "index.html").read_text()
+    assets = re.findall(r'(?:src|href)="([^"]+)"', page_source)
+    assert "tokens.css" in assets, "index.html no longer links the token file"
+    for name in assets:
+        source = OVERLAY / name
+        assert source.exists(), f"index.html links {name}, which does not exist"
+        shutil.copy(source, stage / name)
     (stage / "driver.js").write_text(DRIVER)
     (stage / "measure.js").write_text(MEASURE.replace("__PROBES__", probes))
 

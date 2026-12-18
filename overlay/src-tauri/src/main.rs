@@ -41,6 +41,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
+use tauri_plugin_global_shortcut::GlobalShortcutExt;
 
 #[derive(Clone, Serialize)]
 struct Wire(serde_json::Value);
@@ -198,7 +199,48 @@ fn approve(
 
 #[tauri::command]
 fn dismiss(window: tauri::Window) -> Result<(), String> {
+    // Give Esc back to the rest of the machine the moment the panel goes away.
+    let _ = window.app_handle().global_shortcut().unregister(ESCAPE);
     window.hide().map_err(|e| e.to_string())
+}
+
+/// Put the panel on screen. The counterpart to `dismiss`, and it was missing.
+///
+/// The window is created `visible: false` and `window.show()` appeared in
+/// exactly one place: the global-shortcut handler. So the panel could only
+/// ever be revealed by the user pressing the hotkey — except that no shortcut
+/// was ever registered, so that handler never ran either. The window could not
+/// be shown by any route at all.
+///
+/// Meanwhile `approval_pending` rendered a complete approval card, with its
+/// arguments and its taint warning, into a window nobody could see. The user
+/// was never told they were being asked.
+///
+/// The renderer always believed otherwise: `show()` in app.js is called from
+/// `wake_requested`, `turn_started` *and* `approval_pending`, and all it could
+/// do was remove a CSS class from a hidden window's body. The README's
+/// approval-channel section describes a panel that "appears over whatever you
+/// were working in", and the arming delay exists precisely because it "can
+/// appear under your cursor mid-click". None of that could happen.
+///
+/// This is the same shape as the defect that section already records — the
+/// non-activating panel test passed for weeks while the overlay ate keystrokes
+/// "because the code *tried*". Source checks confirmed the renderer called
+/// `show()`; nothing confirmed a window arrived on screen.
+///
+/// `show()` does not activate: the app is an Accessory with no Dock icon and
+/// the window is `focus: false`, which is what makes it safe to present
+/// without stealing the keystroke the user was in the middle of typing.
+#[tauri::command]
+fn present(window: tauri::Window) -> Result<(), String> {
+    window.show().map_err(|e| e.to_string())?;
+    // Esc is bound only while the panel is up. A non-activating panel never
+    // receives ordinary key events, so Esc has to be a *global* shortcut — and
+    // a global Esc held for the life of the process would take Esc away from
+    // every other application on the machine. It is grabbed here and released
+    // in `dismiss`.
+    let _ = window.app_handle().global_shortcut().register(ESCAPE);
+    Ok(())
 }
 
 /// Ask the voice process to start listening. The hotkey's only job.
@@ -293,6 +335,13 @@ fn make_non_activating(window: &tauri::WebviewWindow) {
 #[cfg(not(target_os = "macos"))]
 fn make_non_activating(_window: &tauri::WebviewWindow) {}
 
+/// Wake. The one hotkey, and it has to be registered or the handler is dead
+/// code — which is exactly what it was.
+const WAKE: &str = "CmdOrCtrl+Shift+J";
+
+/// Dismiss, bound only while the panel is visible. See `present`.
+const ESCAPE: &str = "Escape";
+
 fn socket_path() -> String {
     std::env::var("JARVIS_BROKER_SOCKET").unwrap_or_else(|_| {
         let home = std::env::var("HOME").unwrap_or_default();
@@ -340,7 +389,7 @@ fn main() {
                 .build(),
         )
         .manage(Arc::clone(&broker))
-        .invoke_handler(tauri::generate_handler![approve, dismiss])
+        .invoke_handler(tauri::generate_handler![approve, dismiss, present])
         .setup(move |app| {
             // Accessory: no Dock icon, no menu bar, never the active app.
             #[cfg(target_os = "macos")]
@@ -348,6 +397,21 @@ fn main() {
 
             if let Some(window) = app.get_webview_window("overlay") {
                 make_non_activating(&window);
+            }
+
+            // Register the wake hotkey. Without this the shortcut handler is
+            // unreachable: the plugin was built and its handler written, but
+            // nothing ever called `register`, so no key combination reached it
+            // and the overlay had no ingress of its own at all.
+            //
+            // A failure here is reported and not fatal. The combination can be
+            // taken by another application, and an overlay that refuses to
+            // start because a hotkey is busy is worse than one that still
+            // shows approvals and says the hotkey is unavailable.
+            if let Err(err) = app.global_shortcut().register(WAKE) {
+                eprintln!("jarvis-overlay: hotkey {WAKE} unavailable: {err}");
+            } else {
+                eprintln!("jarvis-overlay: hotkey {WAKE} registered");
             }
 
             let handle = app.handle().clone();

@@ -163,17 +163,26 @@ const handlers = {
       // Capped, matching ApprovalPrompt.render in Python. Uncapped, sixty
       // ingested sources pushed the Approve button off screen — measured, not
       // supposed; see tests/test_overlay_geometry.py.
+      // The sentence above is pinned; the sources below it scroll. The whole
+      // block used to be rigid, and on the real 320-point window five sources
+      // and a wrapped heading came to 129px of a 140px card — which left no
+      // room for the buttons and pushed Approve out of the window entirely.
+      // Scrolling the list is not the same as hiding it: the head states that
+      // the turn is tainted and never moves, and every source remains
+      // reachable.
+      const list = el("div", "taint-sources");
       for (const source of prompt.taint.slice(0, MAX_TAINT_SOURCES)) {
-        warn.appendChild(
+        list.appendChild(
           el("div", "taint-source", `${source.channel}: ${source.locator}`),
         );
       }
       if (prompt.taint.length > MAX_TAINT_SOURCES) {
-        warn.appendChild(
+        list.appendChild(
           el("div", "taint-source",
              `… and ${prompt.taint.length - MAX_TAINT_SOURCES} more`),
         );
       }
+      warn.appendChild(list);
       card.appendChild(warn);
     }
 
@@ -259,6 +268,11 @@ listen("broker-disconnected", () => {
 
 function show() {
   els.root.classList.remove("hidden");
+  // Removing the class is not enough and never was. The Tauri window is
+  // created hidden, so without this the whole renderer — including a pending
+  // approval's arguments and taint warning — paints into a window that is not
+  // on screen. See the `present` command in main.rs.
+  invoke("present");
   cancelDismiss();
 }
 
