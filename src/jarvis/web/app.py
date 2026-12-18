@@ -42,6 +42,7 @@ from jarvis.llm import ProviderConfig, build_provider, known_providers
 from jarvis.provenance import TurnContext
 from jarvis.rag import KnowledgeIndex, load_document, load_folder
 from jarvis.servers import fs as fs_server
+from jarvis.servers import fsx as fsx_server
 from jarvis.servers import shell as shell_server
 from jarvis.settings import Settings
 
@@ -98,7 +99,9 @@ class JarvisApp:
         self.audit = AuditLog(config.audit_path)
         self.killswitch = KillSwitch(config.killswitch_path)
         self.broker = Broker(config, audit=self.audit, killswitch=self.killswitch)
-        self.servers = [fs_server.build(self.broker), shell_server.build(self.broker)]
+        self.servers = [fs_server.build(self.broker),
+                        fsx_server.build(self.broker),
+                        shell_server.build(self.broker)]
         self.index = KnowledgeIndex(self._index_path(), embed=self._embed_fn())
         self.device = host()
         self.turn: TurnContext | None = None

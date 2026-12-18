@@ -96,6 +96,37 @@ tier = "confirm"
 [[tools]]
 tool = "fs.delete"
 tier = "confirm"
+note = "moves to the Trash; recoverable"
+
+[[tools]]
+tool = "fs.purge"
+tier = "never"
+note = """Permanent deletion, no Trash. Never-tier by default: fs.delete
+already covers deleting things, and the only thing purge adds is
+irreversibility. Change this to confirm if you genuinely need it, knowing
+that an approved purge cannot be undone."""
+
+[[tools]]
+tool = "fs.search"
+tier = "auto"
+note = "read-only, confined to the roots like every other read"
+
+[[tools]]
+tool = "fs.mkdir"
+tier = "confirm"
+
+[[tools]]
+tool = "fs.move"
+tier = "confirm"
+
+[[tools]]
+tool = "fs.copy"
+tier = "confirm"
+
+[[tools]]
+tool = "fs.patch"
+tier = "confirm"
+note = "replaces one exact span; refuses an ambiguous match"
 
 # -- shell --
 [[tools]]
