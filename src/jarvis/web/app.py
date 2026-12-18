@@ -74,6 +74,12 @@ class AutonomyRequest(BaseModel):
     path_prefix: str | None = None
 
 
+class ModeRequest(BaseModel):
+    mode: str
+    ttl_minutes: int | None = None
+    path_prefix: str | None = None
+
+
 class ApprovalRequest(BaseModel):
     approve: bool
 
@@ -194,7 +200,8 @@ def build_app(config: PolicyConfig | None = None,
             "knowledge": state.index.stats(),
             "roots": [str(r) for r in state.config.roots],
             "tools": sorted({n for s in state.servers for n in s._tools}),
-            "autonomy": {"enabled": state.settings.autonomy.enabled,
+            "autonomy": {"mode": state.settings.autonomy.mode,
+                         "enabled": state.settings.autonomy.enabled,
                          "live_grants": len(state.broker.standing.active()),
                          "attended": state.broker.standing.attended},
             "killswitch": state.killswitch.state().describe(),
@@ -373,6 +380,36 @@ def build_app(config: PolicyConfig | None = None,
         if not request.enabled:
             return {"enabled": False, "revoked": state.agent.disable_autonomy()}
         return state.agent.enable_autonomy(state.turn or state.new_turn())
+
+    @app.post("/api/mode")
+    def set_mode(request: ModeRequest) -> dict[str, Any]:
+        """Switch autonomy mode. The only way the UI changes what runs
+        unprompted — and it changes it by replacing standing grants, not by
+        setting a flag anything consults at decision time."""
+        from jarvis.autonomy import Mode, Scope
+
+        try:
+            mode = Mode(request.mode.lower())
+        except ValueError:
+            raise HTTPException(
+                400, f"unknown mode {request.mode!r}; expected one of "
+                     f"{', '.join(m.value for m in Mode)}") from None
+
+        scope = Scope(
+            path_prefix=Path(request.path_prefix).expanduser()
+            if request.path_prefix else None,
+            ttl_minutes=request.ttl_minutes or 60,
+        )
+        turn = state.turn or state.new_turn()
+        report = state.agent.set_mode(mode, turn, scope)
+
+        state.settings.autonomy.enabled = mode is not Mode.SUPERVISED
+        state.settings.autonomy.auto_tier_ceiling = (
+            "auto" if mode is Mode.SUPERVISED else "confirm")
+        state.settings.autonomy.ttl_minutes = scope.clamp().ttl_minutes
+        state.settings.autonomy.mode = mode.value
+        state.settings.save()
+        return report
 
     @app.post("/api/killswitch")
     def engage_killswitch() -> dict[str, Any]:

@@ -29,6 +29,9 @@ DEFAULT_SETTINGS_PATH = Path(
 class AutonomySettings:
     """See DECISIONS.md D2. This widens tiers; it never disables approval."""
 
+    mode: str = "supervised"
+    """supervised | copilot | autonomous. See autonomy.py."""
+
     enabled: bool = False
     """Off by default, and off is the honest default: the brief's "Autonomous
     Mode" is the dangerous half of the toggle, so it is opt-in."""

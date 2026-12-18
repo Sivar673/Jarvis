@@ -186,6 +186,9 @@ class Agent:
         self.provider = provider
         self.index = index
         self.history: list[Message] = []
+        self.autonomy_state: Any = None
+        """Reported to the UI, never consulted when deciding anything."""
+
         self.pending: tuple[ApprovalPrompt, str, dict[str, Any]] | None = None
         """The prompt awaiting an answer, with the call that produced it.
 
@@ -551,6 +554,20 @@ class Agent:
         self.pending = None
 
     # -- autonomy --------------------------------------------------------
+
+    def set_mode(self, mode, turn: TurnContext, scope=None) -> dict[str, Any]:
+        """Switch autonomy mode. See autonomy.py for why it is standing grants.
+
+        The agent holds the resulting state only to report it; nothing here
+        consults it when deciding whether a call may run. That decision stays
+        entirely with the broker, which is why a mode cannot become a second,
+        weaker policy path.
+        """
+        from jarvis import autonomy
+
+        self.autonomy_state = autonomy.apply(
+            mode, self.broker, turn, sorted(self._servers), scope)
+        return self.autonomy_state.to_wire()
 
     def enable_autonomy(self, turn: TurnContext) -> dict[str, Any]:
         """Stop prompting for confirm-tier calls, within limits. See D2.
