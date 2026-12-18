@@ -1,4 +1,74 @@
-# Jarvis — capability layer
+# Jarvis
+
+A personal assistant that runs on your own machine, talks to free models,
+learns from your own documents, and asks before it touches anything.
+
+```bash
+git clone https://github.com/Sivar673/Jarvis.git && cd Jarvis
+python3 -m venv .venv && .venv/bin/pip install -e ".[dev]"
+.venv/bin/jarvis web          # then open http://127.0.0.1:8765
+```
+
+The setup wizard runs on first launch: pick a model, point it at your files,
+choose how much to allow. It starts working before you configure anything —
+the built-in `echo` provider needs no key, no download and no network, so the
+whole thing is exercisable on a fresh clone.
+
+**Before you give it access to anything you care about**, edit
+[`policy.toml`](policy.toml) and declare your roots. Every path outside them
+is refused, so that list is the whole of what Jarvis can reach.
+
+```toml
+[roots]
+allow = ["~/Documents/notes", "~/Projects/scratch"]
+```
+
+| | |
+|---|---|
+| Models | Ollama (local, no key), Groq, Gemini, OpenRouter — all free tiers |
+| Your files | txt, Markdown, PDF, source. Indexed locally, answers cite the passage |
+| On your phone | `jarvis web --host 0.0.0.0`, then Add to Home Screen. See [the phone client](#on-your-phone) |
+| Stopping it | `jarvis kill`, or the button in the UI. Revokes every grant at once |
+| What it did | `jarvis audit --verify` |
+
+## On your phone
+
+```bash
+.venv/bin/jarvis web --host 0.0.0.0
+```
+
+It prints a pairing link containing a token. Open that on your phone, then
+Share → Add to Home Screen. The token is a shared secret rather than a device
+identity — whoever holds the link has the access you do — so away from your
+own network, put it behind Tailscale or a Cloudflare Tunnel rather than
+forwarding a port. Replacing that token with the Ed25519 device enrollment in
+[`identity.py`](src/jarvis/identity.py) is the next piece of work.
+
+## Three things that will surprise you
+
+**A turn that reads your documents always asks before changing anything**,
+even with autonomous mode on. Retrieved text is ingested as untrusted
+content, and untrusted content can never by itself trigger an action — which
+is the entire point of the layer. "Summarise this PDF and email it" is the
+canonical injection path, and Jarvis cannot tell a file you wrote from one
+somebody sent you.
+
+**Autonomous mode does not turn approval off.** It widens which tiers run
+unprompted, scoped to a folder, time-boxed, audited, and revocable. It never
+covers `shell.run`. See [DECISIONS.md](DECISIONS.md) D2.
+
+**`shell.run` is the weak one** and always asks. It declares no path
+arguments, so it reaches the filesystem without the containment and deny
+checks every other tool passes. Do not grant it standing.
+
+---
+
+The rest of this document is the engineering record: what each phase built,
+what broke, what was measured, and what is still wrong. It is long because
+the reasoning is the point — see [Residual gaps](#residual-gaps) for the
+honest list of what does not work yet.
+
+# The capability layer
 
 Phase 1 built the permission layer with no executors behind it, deliberately:
 the enforcement path existed and was tested before anything could act on a

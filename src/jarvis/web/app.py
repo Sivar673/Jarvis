@@ -22,12 +22,13 @@ from __future__ import annotations
 
 import json
 import queue
+import secrets
 import threading
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -137,6 +138,44 @@ def build_app(config: PolicyConfig | None = None,
 
     app = FastAPI(title="Jarvis", docs_url=None, redoc_url=None)
     app.state.jarvis = state
+
+    LOOPBACK = {"127.0.0.1", "::1", "localhost", "testclient"}
+
+    @app.middleware("http")
+    async def require_token_off_device(request: Request, call_next):
+        """A client that is not on this machine must present the token.
+
+        Keyed on the *client* address rather than on the bind address, so the
+        rule is the same however the server was started: local stays
+        frictionless, anything arriving over the network does not.
+
+        Only `/api/*` is gated. The page, its script and its icons are not
+        secret and have to load before a phone can present anything — the
+        pairing link carries the token in the query string precisely so the
+        first load can hand it to the client, which then keeps it.
+
+        This is a shared bearer secret, which is **weaker than the device
+        identity built in Phase 5**: it proves whoever holds the link, not
+        which device, and it cannot be revoked per device. It is here because
+        the alternative for V1 was binding the LAN with no authentication at
+        all. Replacing it with the Ed25519 enrollment in identity.py is the
+        first thing Phase 2 proper should do.
+        """
+        if request.url.path.startswith("/api/"):
+            client = request.client.host if request.client else ""
+            if client not in LOOPBACK:
+                expected = state.settings.access_token
+                offered = (request.headers.get("authorization", "")
+                           .removeprefix("Bearer ").strip()
+                           or request.query_params.get("token", ""))
+                if not expected or not secrets.compare_digest(offered, expected):
+                    state.audit.write("web_auth_refused", client=client,
+                                      path=request.url.path)
+                    return JSONResponse(
+                        {"detail": "this device is not paired; open the pairing "
+                                   "link shown by `jarvis web --host 0.0.0.0`"},
+                        status_code=401)
+        return await call_next(request)
 
     # -- status and settings ---------------------------------------------
 
@@ -352,13 +391,63 @@ def build_app(config: PolicyConfig | None = None,
         def index_page() -> FileResponse:
             return FileResponse(STATIC / "index.html")
 
+        @app.get("/sw.js")
+        def service_worker() -> FileResponse:
+            """Served from the root, which is the only way it can claim it.
+
+            A service worker's scope defaults to its own directory and cannot
+            be widened above it without a `Service-Worker-Allowed` header, so
+            `/static/sw.js` registering for scope `/` fails outright. The
+            browser's message for this is "An unknown error occurred when
+            fetching the script", which says nothing about scope — found by
+            loading the page and reading the console, not by review.
+            """
+            return FileResponse(STATIC / "sw.js",
+                                media_type="application/javascript")
+
     return app
+
+
+def lan_address() -> str:
+    """This machine's address on the LAN, for the pairing link.
+
+    Uses a UDP socket to a public address to learn which interface the
+    kernel would route through. Nothing is sent — UDP connect only sets the
+    socket's peer — and it beats `gethostbyname(gethostname())`, which
+    returns 127.0.0.1 on a lot of Linux installs.
+    """
+    import socket
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("192.0.2.1", 9))      # TEST-NET-1, never routed
+        return probe.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        probe.close()
 
 
 def run(host_address: str = "127.0.0.1", port: int = 8765,
         config: PolicyConfig | None = None,
         settings: Settings | None = None) -> None:
     import uvicorn
+
+    settings = settings or Settings.load()
+    if host_address not in ("127.0.0.1", "localhost", "::1"):
+        token = settings.ensure_access_token()
+        address = lan_address() if host_address == "0.0.0.0" else host_address
+        print()
+        print("  Reachable from your network. Open this on your phone, then")
+        print("  use Share -> Add to Home Screen:")
+        print()
+        print(f"      http://{address}:{port}/?token={token}")
+        print()
+        print("  Anyone who has that link has the same access you do. The")
+        print("  token is a shared secret, not a device identity — see")
+        print("  web/app.py. Over the open internet, put it behind Tailscale")
+        print("  or a Cloudflare Tunnel rather than forwarding a port.")
+        print()
 
     uvicorn.run(build_app(config, settings), host=host_address, port=port,
                 log_level="warning")

@@ -67,6 +67,12 @@ class Settings:
     temperature: float = 0.7
     max_tokens: int = 2048
 
+    access_token: str = ""
+    """Bearer token required of any client that is not on this machine.
+
+    Empty until something needs it. See `web/app.py`: requests from loopback
+    skip it, so the desktop stays frictionless and the phone does not."""
+
     onboarded: bool = False
     """False until the wizard completes. Drives first-launch routing."""
 
@@ -114,9 +120,20 @@ class Settings:
 
     def redacted(self) -> dict[str, Any]:
         """Safe for the UI, the event stream and the log."""
-        payload = {k: v for k, v in asdict(self).items() if k not in ("path", "api_key")}
+        payload = {k: v for k, v in asdict(self).items()
+                   if k not in ("path", "api_key", "access_token")}
         payload["has_api_key"] = bool(self.api_key)
+        payload["has_access_token"] = bool(self.access_token)
         return payload
+
+    def ensure_access_token(self) -> str:
+        """Mint one if there is none. Called before any non-local bind."""
+        import secrets
+
+        if not self.access_token:
+            self.access_token = secrets.token_urlsafe(24)
+            self.save()
+        return self.access_token
 
     def provider_config(self):
         from jarvis.llm import ProviderConfig

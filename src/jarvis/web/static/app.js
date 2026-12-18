@@ -12,16 +12,40 @@
 // an approval, and does not know what a tier means beyond printing it. When it
 // wants to know whether something is permitted it asks and shows the answer.
 
+// Pairing token. The desktop never needs one — the server waves through
+// anything arriving from loopback — so this stays empty there. A phone picks
+// it up from the ?token= in the pairing link on first load and keeps it, so
+// the link is only needed once and the token stops riding in the URL where a
+// screenshot or a history entry would carry it.
+const TOKEN_KEY = "jarvis.token";
+function pairingToken() {
+  const fromUrl = new URLSearchParams(location.search).get("token");
+  if (fromUrl) {
+    localStorage.setItem(TOKEN_KEY, fromUrl);
+    history.replaceState({}, "", location.pathname);
+    return fromUrl;
+  }
+  return localStorage.getItem(TOKEN_KEY) || "";
+}
+
+function authHeaders(extra) {
+  const headers = Object.assign({}, extra || {});
+  const token = pairingToken();
+  if (token) headers["Authorization"] = `Bearer ${token}`;
+  return headers;
+}
+
 const api = {
   async get(path) {
-    const response = await fetch(path);
+    const response = await fetch(path, { headers: authHeaders() });
+    if (response.status === 401) throw new Error("not paired with this Jarvis");
     if (!response.ok) throw new Error(`${path} -> ${response.status}`);
     return response.json();
   },
   async post(path, body) {
     const response = await fetch(path, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: authHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(body || {}),
     });
     if (!response.ok) {
@@ -240,7 +264,7 @@ async function send(text) {
 
   const response = await fetch("/api/chat", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({ message: text }),
   });
   if (!response.ok || !response.body) {
@@ -378,6 +402,18 @@ $("halt-btn").addEventListener("click", async () => {
   await refresh();
   addMessage("system", halted ? "Kill switch released." : "Kill switch engaged — all tool access is revoked.");
 });
+
+// -- install ----------------------------------------------------------------
+
+// The service worker caches the shell so the app opens on a phone that has
+// left Wi-Fi and can say "cannot reach your desktop" instead of showing a
+// browser error. It never caches the API — see sw.js.
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js", { scope: "/" })
+      .catch(() => { /* an uninstallable page is still a usable page */ });
+  });
+}
 
 // -- boot -------------------------------------------------------------------
 

@@ -444,3 +444,107 @@ def test_the_web_client_never_uses_innerhtml():
                       "document.write", "eval("):
         assert forbidden not in code, f"{forbidden} in the web client"
     assert code.count("textContent") >= 3
+
+
+# -- Phase 2: the PWA and off-device access ---------------------------------
+
+
+def test_the_manifest_is_valid_and_installable(client):
+    http, _ = client
+    response = http.get("/static/manifest.webmanifest")
+    assert response.status_code == 200
+    manifest = json.loads(response.text)
+    assert manifest["display"] == "standalone"
+    assert manifest["start_url"] == "/"
+    sizes = {icon["sizes"] for icon in manifest["icons"]}
+    assert {"192x192", "512x512"} <= sizes
+    assert any(i.get("purpose") == "maskable" for i in manifest["icons"])
+    for icon in manifest["icons"]:
+        assert http.get(icon["src"]).status_code == 200
+
+
+def test_the_page_carries_the_ios_install_tags(client):
+    """Without these, "Add to Home Screen" on iOS opens Safari's chrome and
+    the thing is a bookmark rather than an app."""
+    http, _ = client
+    page = http.get("/").text
+    assert 'name="apple-mobile-web-app-capable" content="yes"' in page
+    assert 'rel="apple-touch-icon"' in page
+    assert 'rel="manifest"' in page
+    assert "viewport-fit=cover" in page
+
+
+def test_the_service_worker_never_caches_the_api():
+    """A cached /api/status would show a stale kill-switch state, and a cached
+    reply would answer a question asked on another device."""
+    source = Path(__file__).resolve().parents[1] / "src/jarvis/web/static/sw.js"
+    code = source.read_text()
+    assert 'url.pathname.startsWith("/api/")' in code
+    assert "return;" in code.split('startsWith("/api/")')[1][:40]
+
+
+def test_a_remote_client_without_a_token_is_refused(v1):
+    """The reason this exists: `--host 0.0.0.0` with no gate hands anyone on
+    the network the same computer access the owner has."""
+    app = build_app(v1["config"], v1["settings"])
+    remote = TestClient(app, client=("192.168.1.50", 51000))
+    response = remote.get("/api/status")
+    assert response.status_code == 401
+    assert "not paired" in response.json()["detail"]
+
+
+def test_a_remote_client_with_the_token_is_allowed(v1):
+    token = v1["settings"].ensure_access_token()
+    app = build_app(v1["config"], v1["settings"])
+    remote = TestClient(app, client=("192.168.1.50", 51000))
+    ok = remote.get("/api/status", headers={"Authorization": f"Bearer {token}"})
+    assert ok.status_code == 200
+    assert remote.get(f"/api/status?token={token}").status_code == 200
+    assert remote.get("/api/status", headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+
+def test_a_remote_client_may_still_load_the_shell(v1):
+    """The page has to load before it can present a token, and the HTML,
+    script and icons are not secret."""
+    v1["settings"].ensure_access_token()
+    app = build_app(v1["config"], v1["settings"])
+    remote = TestClient(app, client=("192.168.1.50", 51000))
+    assert remote.get("/").status_code == 200
+    assert remote.get("/static/app.js").status_code == 200
+
+
+def test_local_clients_never_need_a_token(client, v1):
+    v1["settings"].ensure_access_token()
+    http, _ = client
+    assert http.get("/api/status").status_code == 200
+
+
+def test_the_token_is_never_exposed_through_the_api(client, v1):
+    http, _ = client
+    token = v1["settings"].ensure_access_token()
+    response = http.get("/api/status")
+    assert token not in response.text
+    # Parsed rather than string-matched: the response is compact JSON and the
+    # first version of this assertion looked for a space after the colon.
+    assert response.json()["settings"]["has_access_token"] is True
+
+
+def test_a_refused_remote_request_is_audited(v1):
+    app = build_app(v1["config"], v1["settings"])
+    TestClient(app, client=("10.0.0.9", 4000)).get("/api/status")
+    events = [r["event"] for r in app.state.jarvis.audit.tail(10)]
+    assert "web_auth_refused" in events
+
+
+def test_the_service_worker_is_served_from_the_root(client):
+    """A worker's scope cannot be wider than its own directory, so one served
+    from /static/ can never control /. The browser reports this as "an unknown
+    error occurred when fetching the script", which names neither scope nor
+    path — found by loading the page and reading the console."""
+    http, _ = client
+    response = http.get("/sw.js")
+    assert response.status_code == 200
+    assert "javascript" in response.headers["content-type"]
+
+    source = Path(__file__).resolve().parents[1] / "src/jarvis/web/static/app.js"
+    assert 'register("/sw.js"' in source.read_text()
