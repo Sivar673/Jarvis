@@ -28,6 +28,8 @@ dependencies = [
     "scikit-learn>=1.4",       # TF-IDF retrieval (rag/index.py)
     "numpy>=1.26",             #   and its cosine maths
     "pypdf>=4.0",              # PDF ingest (rag/documents.py)
+    "psutil>=5.9",           # process and system tools (servers/osctl.py)
+    "send2trash>=1.8",       # fs.delete goes to the Trash, not oblivion
 ]
 
 [project.scripts]

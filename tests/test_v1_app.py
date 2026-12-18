@@ -743,3 +743,67 @@ def test_destructiveness_is_judged_on_the_tool_name_not_its_arguments(v1):
 
     assert _is_destructive("fs.delete") and _is_destructive("process.kill")
     assert not _is_destructive("fs.write") and not _is_destructive("fs.read")
+
+
+# Import name != distribution name, and some imports arrive transitively.
+# Listed explicitly rather than pattern-matched: each entry is a claim that
+# something else in pyproject pulls this in, and a wrong claim should be
+# wrong in a readable way.
+KNOWN_INDIRECT = {
+    "sklearn": "the import name of scikit-learn",
+    "torch": "pulled in by silero-vad, in the voice extra",
+    "avfoundation": "pyobjc-framework-AVFoundation, voice extra, macOS only",
+    "corefoundation": "pyobjc-core, under the same extra",
+    "objc": "pyobjc-core",
+    "win32api": "pywin32, Windows only",
+    "win32gui": "pywin32, Windows only",
+}
+
+
+def test_every_third_party_import_is_declared_as_a_dependency():
+    """`pip install -e .` has to produce a package that starts.
+
+    It did not, twice. First fastapi/sklearn/pypdf and the rest were imported
+    before they were declared; then psutil and send2trash were added to the
+    code and the edit that was supposed to add them to pyproject silently did
+    not match. Both were found by CI installing on a clean machine, which is
+    the only place the difference shows — a developer's venv already has
+    everything.
+    """
+    import ast
+    import sys
+    import tomllib
+
+    repo = Path(__file__).resolve().parents[1]
+    declared = tomllib.loads((repo / "pyproject.toml").read_text())
+    required = set()
+    for spec in declared["project"]["dependencies"]:
+        name = spec.split(">")[0].split("<")[0].split("=")[0].split(";")[0]
+        required.add(name.strip().replace("-", "_").casefold())
+    for extra in declared["project"].get("optional-dependencies", {}).values():
+        for spec in extra:
+            name = spec.split(">")[0].split("<")[0].split("=")[0].split(";")[0]
+            required.add(name.strip().replace("-", "_").casefold())
+
+    stdlib = set(sys.stdlib_module_names) | {"jarvis"}
+    missing: dict[str, str] = {}
+    for source in (repo / "src" / "jarvis").rglob("*.py"):
+        tree = ast.parse(source.read_text())
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                names = [a.name for a in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                names = [node.module]
+            else:
+                continue
+            for name in names:
+                top = name.split(".")[0].casefold()
+                if top in stdlib or top in required:
+                    continue
+                if top in KNOWN_INDIRECT:
+                    continue
+                missing.setdefault(top, str(source.relative_to(repo)))
+
+    assert not missing, (
+        "imported but not declared in pyproject.toml: "
+        + ", ".join(f"{k} ({v})" for k, v in sorted(missing.items())))
