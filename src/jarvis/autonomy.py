@@ -98,6 +98,19 @@ NEVER_AUTOMATIC: frozenset[str] = frozenset({
     "gui.drag",
     "gui.type_text",
     "gui.hotkey",
+    # Navigating is an outbound request with a model-chosen URL, which makes
+    # it the one verb here that can move data off the machine without any
+    # file ever being read. `system.open_url` has carried that warning since
+    # Phase 2; a mode that granted the headless equivalent would be worse,
+    # because nothing is displayed for the user to notice.
+    "browser.open",
+    # Clicking and typing in a page submits forms, sends messages and
+    # completes purchases. The page is untrusted content by definition, so
+    # this is the one place where the thing being acted on and the thing that
+    # might be steering the action are the same bytes.
+    "browser.click",
+    "browser.fill",
+    "browser.press",
 })
 """Tools no mode will ever grant, whatever their tier says.
 

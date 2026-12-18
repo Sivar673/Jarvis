@@ -30,6 +30,13 @@ dependencies = [
     "pypdf>=4.0",              # PDF ingest (rag/documents.py)
     "psutil>=5.9",           # process and system tools (servers/osctl.py)
     "send2trash>=1.8",       # fs.delete goes to the Trash, not oblivion
+    # The agent's browser (browser.py, servers/browse.py). The Python package
+    # is small; the ~150MB Chromium it drives is a separate `playwright install
+    # chromium` that no dependency declaration can perform. So the import is
+    # guaranteed here and the missing *browser* is a clean refusal naming that
+    # command — which is tested, because "browser failed" with no next step
+    # sends the user to a search engine for a one-line answer.
+    "playwright>=1.40",
     # Perception and synthetic input (osadapter/macos.py). Quartz carries
     # CGEvent and the display geometry, ApplicationServices the accessibility
     # API, Cocoa the running-application list. Declared rather than left
