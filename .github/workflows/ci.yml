@@ -1,0 +1,110 @@
+# CI runs the suite on both platforms. Windows is expected to fail today and
+# that is the point: this repository has no Windows support yet, and the
+# honest way to add it is to let a Windows machine report what breaks rather
+# than to write untested replacements for a security boundary on a Mac.
+#
+# So the Windows job is `continue-on-error` and publishes a readiness summary.
+# When it goes green the flag comes off and Windows becomes a gate like macOS.
+name: ci
+
+on:
+  push:
+    branches: [main, phase-2]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-macos:
+    name: python · macos
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Test
+        run: pytest -q
+
+  python-windows:
+    name: python · windows (readiness)
+    runs-on: windows-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Import check
+        # Separate from the suite: if the package cannot even import on
+        # Windows, the test failures below are all one cause and the list is
+        # noise. This says which it is.
+        run: python -c "import jarvis, jarvis.broker, jarvis.agent, jarvis.web.app; print('imports ok')"
+      - name: Test
+        id: suite
+        run: pytest -q --tb=no -rf
+      - name: Readiness summary
+        if: always()
+        shell: bash
+        run: |
+          echo "### Windows readiness" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          if [ "${{ steps.suite.outcome }}" = "success" ]; then
+            echo "Suite is **green on Windows**. Remove \`continue-on-error\` from this job." >> $GITHUB_STEP_SUMMARY
+          else
+            echo "Suite is **not yet green on Windows**. See the failures above." >> $GITHUB_STEP_SUMMARY
+            echo "Known blockers: \`safeio\` dir-fd walk (O_NOFOLLOW/O_DIRECTORY), path containment (drive letters, UNC, reserved names), \`os.getuid\`." >> $GITHUB_STEP_SUMMARY
+          fi
+
+  static-checks:
+    name: static · js + config
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Syntax-check the browser code
+        # No bundler and no framework, so this is the whole build: every
+        # script the pages load has to parse.
+        run: |
+          for f in src/jarvis/web/static/*.js overlay/src/*.js; do
+            node --check "$f" && echo "ok   $f"
+          done
+      - name: Validate JSON and manifests
+        run: |
+          for f in src/jarvis/web/static/manifest.webmanifest \
+                   overlay/src-tauri/tauri.conf.json; do
+            node -e "JSON.parse(require('fs').readFileSync('$f','utf8'))" && echo "ok   $f"
+          done
+
+  rust:
+    name: cargo check · ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: overlay/src-tauri
+      - name: Linux deps
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: cargo check
+        working-directory: overlay/src-tauri
+        run: cargo check --locked

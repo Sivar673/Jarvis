@@ -17,7 +17,17 @@ requires-python = ">=3.11"
 # extension, so the permission layer no longer installs from source alone on
 # a platform without a wheel.
 dependencies = [
-    "cryptography>=42.0",      # Ed25519 only; see identity.py
+    "cryptography>=42.0",      # Ed25519 device identity; see identity.py
+    # The V1 assistant. These were imported before they were declared, so
+    # `pip install -e .` produced a package that could not start — found by
+    # writing the CI that installs it on a clean machine.
+    "fastapi>=0.110",          # local web app and the PWA backend
+    "uvicorn>=0.27",           #   its server
+    "pydantic>=2.0",           #   request models
+    "httpx>=0.27",             # every LLM provider
+    "scikit-learn>=1.4",       # TF-IDF retrieval (rag/index.py)
+    "numpy>=1.26",             #   and its cosine maths
+    "pypdf>=4.0",              # PDF ingest (rag/documents.py)
 ]
 
 [project.scripts]

@@ -1,0 +1,72 @@
+# Tagged releases build installers for both platforms.
+#
+# macOS ships two architectures as separate bundles rather than a universal
+# binary: the overlay links objc2 and a universal build doubles the download
+# for everyone to save one download for the few people who switch machines.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build (e.g. v0.4.0)"
+        required: true
+
+jobs:
+  build:
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            label: macOS · Apple Silicon
+            target: aarch64-apple-darwin
+            args: --target aarch64-apple-darwin
+          - os: macos-latest
+            label: macOS · Intel
+            target: x86_64-apple-darwin
+            args: --target x86_64-apple-darwin
+          - os: windows-latest
+            label: Windows · x64
+            target: x86_64-pc-windows-msvc
+            args: --target x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: overlay/src-tauri
+          key: ${{ matrix.target }}
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify the backend installs on this platform
+        # A release whose installer builds but whose backend cannot start is
+        # worse than no release. Cheap, and it fails the right job.
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+          python -c "import jarvis.web.app; print('backend ok')"
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: overlay
+          tagName: ${{ github.event.inputs.tag || github.ref_name }}
+          releaseName: "Jarvis ${{ github.event.inputs.tag || github.ref_name }}"
+          releaseBody: |
+            Installers for macOS (Apple Silicon and Intel) and Windows 10/11.
+
+            The desktop app is the approval overlay and HUD; the assistant
+            backend runs from source — see the README quick start.
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}
