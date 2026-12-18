@@ -46,6 +46,7 @@ from jarvis.approval import ApprovalPrompt
 from jarvis.broker import Broker, ToolRequest
 from jarvis.errors import ApprovalRequired, Denied, KillSwitchEngaged
 from jarvis.llm import LLMError, Message, Provider
+from jarvis.llm.base import ToolCall
 from jarvis.provenance import Channel, TurnContext
 from jarvis.rag import KnowledgeIndex
 from jarvis.servers.base import ToolServer
@@ -109,8 +110,20 @@ class ToolOutcome:
     args_digest: str = ""
 
     def as_feedback(self) -> str:
+        """What the model sees after a tool ran.
+
+        The closing instruction is not decoration. A small model handed a tool
+        result will often emit another call — llama3.2 answered a successful
+        `fs.list` by restating the same call as JSON, which then became the
+        user-visible reply. Telling it the result is in hand and the next move
+        is prose costs one line and fixes the common case."""
         status = "OK" if self.ok else "REFUSED"
-        return f"[tool {self.name} -> {status}]\n{self.text}"
+        nudge = ("Now answer the user in plain language using this result. "
+                 "Only call another tool if you still need different "
+                 "information." if self.ok else
+                 "Explain this refusal to the user, or correct the call. Do "
+                 "not try to work around it.")
+        return f"[tool {self.name} -> {status}]\n{self.text}\n\n{nudge}"
 
 
 @dataclass
@@ -157,6 +170,25 @@ class Agent:
                 self._servers[name] = server
 
     # -- prompt assembly -------------------------------------------------
+
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        """The catalogue as function schemas, for native tool calling.
+
+        Built from the same `ToolSpec` the text catalogue is built from, so a
+        model using either route sees the same tools with the same arguments
+        and the broker is the only thing deciding whether a call is allowed.
+        """
+        out = []
+        for name, server in sorted(self._servers.items()):
+            spec = server._tools[name]
+            tier, _ = self.broker.config.tier_for_tool(name, {})
+            out.append({
+                "name": name,
+                "description": (f"{spec.description or name} "
+                                f"(permission tier: {tier.value})").strip(),
+                "parameters": spec.schema or {"type": "object", "properties": {}},
+            })
+        return out
 
     def tool_catalogue(self) -> str:
         lines = []
@@ -218,12 +250,23 @@ class Agent:
                         + self.history[-MAX_HISTORY_MESSAGES:]
                         + working)
             try:
-                text = self._stream(messages, on_chunk)
+                text, native = self._stream(messages, on_chunk)
             except LLMError as exc:
                 result.error = str(exc)
                 break
 
-            calls = self._parse_calls(text)
+            # Native calls win when the provider made any. The text protocol
+            # stays as the fallback for providers without function calling —
+            # `echo`, gemini for now — and for a model that describes a call
+            # in prose despite having the schema.
+            if native:
+                calls = [{"name": c.name, "args": c.args} for c in native]
+            else:
+                calls = self._parse_calls(text)
+                if not calls:
+                    salvaged = self._salvage_call(text)
+                    if salvaged is not None:
+                        calls = [salvaged]
             visible = TOOL_PATTERN.sub("", text).strip()
 
             if not calls:
@@ -245,7 +288,8 @@ class Agent:
                 result.halted = True
                 break
 
-            working.append(Message("assistant", text))
+            working.append(Message("assistant", text or
+                                   f"Calling {outcome.name}."))
             working.append(Message("user", outcome.as_feedback()))
         else:
             result.reply = (result.reply or
@@ -257,14 +301,53 @@ class Agent:
         return result
 
     def _stream(self, messages: list[Message],
-                on_chunk: Callable[[str], None] | None) -> str:
-        pieces = []
-        for chunk in self.provider.generate(messages):
+                on_chunk: Callable[[str], None] | None
+                ) -> tuple[str, list[ToolCall]]:
+        pieces: list[str] = []
+        calls: list[ToolCall] = []
+        tools = self.tool_schemas() if self.provider.supports_tools else None
+        for chunk in self.provider.generate(messages, tools):
             if chunk.text:
                 pieces.append(chunk.text)
                 if on_chunk:
                     on_chunk(chunk.text)
-        return "".join(pieces)
+            calls.extend(chunk.tool_calls)
+        return "".join(pieces), calls
+
+    def _salvage_call(self, text: str) -> dict[str, Any] | None:
+        """Last resort: a reply that *is* a tool call wearing another shape.
+
+        Small models improvise. Observed from llama3.2 in one session:
+
+            <fs.list path="...">                         (no JSON at all)
+            {"name": "fs.list", "parameters": {...}}     (bare, wrong key)
+            <tool>{"name": "fs", "args": {"f": "list"}}  (unclosed, invented)
+
+        Native function calling fixed the common path, but a model can still
+        describe a call in prose, and when it does the blob becomes the
+        user-visible reply. This recognises a bare JSON object naming a real
+        tool and runs it rather than printing it.
+
+        Deliberately narrow: the name must match a tool that exists, so this
+        cannot invent a call out of arbitrary JSON in a reply. Anything it
+        does recognise still goes through the broker like any other call.
+        """
+        stripped = text.strip()
+        if not (stripped.startswith("{") and stripped.endswith("}")):
+            return None
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        name = str(payload.get("name", ""))
+        if name not in self._servers:
+            return None
+        for key in ("args", "arguments", "parameters", "input"):
+            if isinstance(payload.get(key), dict):
+                return {"name": name, "args": payload[key]}
+        return {"name": name, "args": {}}
 
     def _parse_calls(self, text: str) -> list[dict[str, Any]]:
         calls = []

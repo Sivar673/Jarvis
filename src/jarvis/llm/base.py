@@ -43,11 +43,37 @@ class Message:
 
 
 @dataclass(frozen=True)
+class ToolCall:
+    """A tool the model asked for, however it asked.
+
+    Normalised here so the agent does not care whether it arrived as a
+    native function call or as text it had to parse."""
+
+    name: str
+    args: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class Chunk:
     """One streamed fragment."""
 
     text: str
     done: bool = False
+    tool_calls: tuple["ToolCall", ...] = ()
+    """Non-empty only from a provider using native function calling."""
+
+
+def tool_name_to_wire(name: str) -> str:
+    """`fs.list` -> `fs_list`.
+
+    OpenAI-shaped APIs validate function names against
+    `^[a-zA-Z0-9_-]{1,64}$`, which a dotted name fails. Ollama accepts dots,
+    but one spelling across providers is cheaper than two code paths."""
+    return name.replace(".", "_")
+
+
+def tool_name_from_wire(name: str) -> str:
+    return name.replace("_", ".", 1)
 
 
 @dataclass(frozen=True)
@@ -74,6 +100,16 @@ class Provider:
     """Base class. Subclasses implement `generate` and `available`."""
 
     name = "base"
+    supports_tools = False
+    """True when the provider has native function calling.
+
+    Phase 1 used a text protocol everywhere, on the reasoning that native
+    support was inconsistent across free models. Running llama3.2 showed that
+    reasoning was backwards: a 3B model ignores a described format and invents
+    its own (`<fs.list path="...">`), while the *same* model follows a native
+    tool schema reliably. Inconsistent support is an argument for a fallback,
+    not for refusing the good path. See DECISIONS.md D6."""
+
     needs_key = False
     """True for hosted providers. Drives what the onboarding wizard asks for."""
 
@@ -83,16 +119,19 @@ class Provider:
     def __init__(self, config: ProviderConfig):
         self.config = config
 
-    def generate(self, messages: list[Message]) -> Iterator[Chunk]:
+    def generate(self, messages: list[Message],
+                 tools: list[dict[str, Any]] | None = None) -> Iterator[Chunk]:
+        """Stream a reply. `tools` is ignored unless `supports_tools`."""
         raise NotImplementedError
 
     def available(self) -> tuple[bool, str]:
         """(ready, why not). Called by the wizard to show a live status dot."""
         return True, ""
 
-    def complete(self, messages: list[Message]) -> str:
+    def complete(self, messages: list[Message],
+                 tools: list[dict[str, Any]] | None = None) -> str:
         """Collect a stream into a string. For tests and non-streaming callers."""
-        return "".join(chunk.text for chunk in self.generate(messages))
+        return "".join(chunk.text for chunk in self.generate(messages, tools))
 
 
 _REGISTRY: dict[str, Callable[[ProviderConfig], Provider]] = {}

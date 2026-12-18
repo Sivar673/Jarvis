@@ -23,8 +23,11 @@ from jarvis.llm.base import (
     Message,
     Provider,
     ProviderConfig,
+    ToolCall,
     key_from_env,
     register,
+    tool_name_from_wire,
+    tool_name_to_wire,
 )
 
 TIMEOUT = httpx.Timeout(connect=5.0, read=120.0, write=10.0, pool=5.0)
@@ -45,7 +48,8 @@ class EchoProvider(Provider):
     name = "echo"
     setup_hint = "Works immediately. Replace it with Ollama or a free API key for real answers."
 
-    def generate(self, messages: list[Message]) -> Iterator[Chunk]:
+    def generate(self, messages: list[Message],
+                 tools: list[dict] | None = None) -> Iterator[Chunk]:
         last = next((m for m in reversed(messages) if m.role == "user"), None)
         context = [m for m in messages if m.role == "system"]
         text = (
@@ -64,6 +68,7 @@ class OllamaProvider(Provider):
     """A local model over HTTP. Free in the sense that matters most."""
 
     name = "ollama"
+    supports_tools = True
     needs_key = False
     help_url = "https://ollama.com/download"
     setup_hint = ("Install Ollama, then run:  ollama pull llama3.2  "
@@ -96,14 +101,24 @@ class OllamaProvider(Provider):
         except httpx.HTTPError:
             return []
 
-    def generate(self, messages: list[Message]) -> Iterator[Chunk]:
-        payload = {
+    def generate(self, messages: list[Message],
+                 tools: list[dict] | None = None) -> Iterator[Chunk]:
+        payload: dict = {
             "model": self.config.model or "llama3.2",
             "messages": [m.to_wire() for m in messages],
             "stream": True,
             "options": {"temperature": self.config.temperature,
                         "num_predict": self.config.max_tokens},
         }
+        if tools:
+            payload["tools"] = [
+                {"type": "function",
+                 "function": {"name": tool_name_to_wire(t["name"]),
+                              "description": t.get("description", ""),
+                              "parameters": t.get("parameters")
+                              or {"type": "object", "properties": {}}}}
+                for t in tools
+            ]
         try:
             with httpx.stream("POST", f"{self._base}/api/chat", json=payload,
                               timeout=TIMEOUT) as response:
@@ -115,9 +130,24 @@ class OllamaProvider(Provider):
                         frame = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    piece = frame.get("message", {}).get("content", "")
+                    message = frame.get("message", {})
+                    piece = message.get("content", "")
                     if piece:
                         yield Chunk(piece)
+                    calls = []
+                    for call in message.get("tool_calls") or []:
+                        function = call.get("function", {})
+                        arguments = function.get("arguments") or {}
+                        if isinstance(arguments, str):
+                            try:
+                                arguments = json.loads(arguments)
+                            except json.JSONDecodeError:
+                                arguments = {}
+                        calls.append(ToolCall(
+                            name=tool_name_from_wire(str(function.get("name", ""))),
+                            args=arguments if isinstance(arguments, dict) else {}))
+                    if calls:
+                        yield Chunk("", tool_calls=tuple(calls))
                     if frame.get("done"):
                         yield Chunk("", done=True)
                         return
@@ -147,6 +177,7 @@ class _OpenAIShaped(Provider):
     default_model = ""
     default_base = ""
     needs_key = True
+    supports_tools = True
 
     def _key(self) -> str:
         # Config first, env second — see key_from_env for why that order.
@@ -157,19 +188,30 @@ class _OpenAIShaped(Provider):
             return False, f"no API key set (or ${self.env_names[0]})"
         return True, "key present"
 
-    def generate(self, messages: list[Message]) -> Iterator[Chunk]:
+    def generate(self, messages: list[Message],
+                 tools: list[dict] | None = None) -> Iterator[Chunk]:
         key = self._key()
         if not key:
             raise LLMError(f"{self.name}: no API key configured",
                            provider=self.name)
         base = (self.config.base_url or self.default_base).rstrip("/")
-        payload = {
+        payload: dict = {
             "model": self.config.model or self.default_model,
             "messages": [m.to_wire() for m in messages],
             "stream": True,
             "temperature": self.config.temperature,
             "max_tokens": self.config.max_tokens,
         }
+        if tools:
+            payload["tools"] = [
+                {"type": "function",
+                 "function": {"name": tool_name_to_wire(t["name"]),
+                              "description": t.get("description", ""),
+                              "parameters": t.get("parameters")
+                              or {"type": "object", "properties": {}}}}
+                for t in tools
+            ]
+        pending: dict[int, dict[str, str]] = {}
         try:
             with httpx.stream("POST", f"{base}/chat/completions", json=payload,
                               headers={"Authorization": f"Bearer {key}"},
@@ -185,6 +227,8 @@ class _OpenAIShaped(Provider):
                         continue
                     data = line[5:].strip()
                     if data == "[DONE]":
+                        for call in _finish_calls(pending):
+                            yield Chunk("", tool_calls=(call,))
                         yield Chunk("", done=True)
                         return
                     try:
@@ -192,13 +236,39 @@ class _OpenAIShaped(Provider):
                     except json.JSONDecodeError:
                         continue
                     for choice in frame.get("choices", []):
-                        piece = choice.get("delta", {}).get("content") or ""
+                        delta = choice.get("delta", {})
+                        piece = delta.get("content") or ""
                         if piece:
                             yield Chunk(piece)
+                        # Streamed tool calls arrive in fragments keyed by
+                        # index; accumulate rather than emitting each sliver.
+                        for fragment in delta.get("tool_calls") or []:
+                            slot = pending.setdefault(
+                                fragment.get("index", 0), {"name": "", "args": ""})
+                            function = fragment.get("function", {})
+                            slot["name"] += function.get("name") or ""
+                            slot["args"] += function.get("arguments") or ""
         except httpx.HTTPError as exc:
             raise LLMError(f"{self.name} request failed: {type(exc).__name__}",
                            provider=self.name) from None
+        for call in _finish_calls(pending):
+            yield Chunk("", tool_calls=(call,))
         yield Chunk("", done=True)
+
+
+def _finish_calls(pending: dict[int, dict[str, str]]) -> list[ToolCall]:
+    """Turn accumulated streamed fragments into calls."""
+    out = []
+    for slot in pending.values():
+        if not slot["name"]:
+            continue
+        try:
+            args = json.loads(slot["args"]) if slot["args"].strip() else {}
+        except json.JSONDecodeError:
+            args = {}
+        out.append(ToolCall(name=tool_name_from_wire(slot["name"]),
+                            args=args if isinstance(args, dict) else {}))
+    return out
 
 
 @register("groq")
@@ -239,7 +309,8 @@ class GeminiProvider(Provider):
             return False, "no API key set (or $GEMINI_API_KEY)"
         return True, "key present"
 
-    def generate(self, messages: list[Message]) -> Iterator[Chunk]:
+    def generate(self, messages: list[Message],
+                 tools: list[dict] | None = None) -> Iterator[Chunk]:
         key = self._key()
         if not key:
             raise LLMError("gemini: no API key configured", provider=self.name)

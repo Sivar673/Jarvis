@@ -41,8 +41,10 @@ class Scripted(Provider):
         super().__init__(config)
         self.script = list(script)
         self.calls = 0
+        self.last_tools = None
 
-    def generate(self, messages):
+    def generate(self, messages, tools=None):
+        self.last_tools = tools
         text = self.script[min(self.calls, len(self.script) - 1)]
         self.calls += 1
         yield Chunk(text)
