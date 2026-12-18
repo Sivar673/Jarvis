@@ -43,6 +43,7 @@ from jarvis.provenance import TurnContext
 from jarvis.rag import KnowledgeIndex, load_document, load_folder
 from jarvis.servers import fs as fs_server
 from jarvis.servers import fsx as fsx_server
+from jarvis.servers import osctl as osctl_server
 from jarvis.servers import shell as shell_server
 from jarvis.settings import Settings
 
@@ -101,6 +102,7 @@ class JarvisApp:
         self.broker = Broker(config, audit=self.audit, killswitch=self.killswitch)
         self.servers = [fs_server.build(self.broker),
                         fsx_server.build(self.broker),
+                        osctl_server.build(self.broker),
                         shell_server.build(self.broker)]
         self.index = KnowledgeIndex(self._index_path(), embed=self._embed_fn())
         self.device = host()
