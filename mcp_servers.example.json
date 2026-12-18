@@ -1,0 +1,26 @@
+{
+  "_comment": [
+    "Copy to mcp_servers.json and edit. Each entry is a process Jarvis",
+    "launches and talks to over stdio.",
+    "",
+    "A discovered tool is INERT until policy.toml has a rule for it:",
+    "unlisted tools fall to default_tier, which is never. Run",
+    "`jarvis mcp --rules` to print the TOML to paste.",
+    "",
+    "An MCP server's tool DESCRIPTIONS go into the model's prompt. Only",
+    "run servers you would run as yourself, because that is what this is."
+  ],
+  "servers": {
+    "filesystem": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "~/Documents"],
+      "enabled": false
+    },
+    "github": {
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "env": { "GITHUB_PERSONAL_ACCESS_TOKEN": "" },
+      "enabled": false
+    }
+  }
+}

@@ -44,6 +44,7 @@ from jarvis.rag import KnowledgeIndex, load_document, load_folder
 from jarvis.servers import fs as fs_server
 from jarvis.servers import fsx as fsx_server
 from jarvis.servers import osctl as osctl_server
+from jarvis.servers.mcpbridge import MCPBridge
 from jarvis.servers import shell as shell_server
 from jarvis.settings import Settings
 
@@ -104,6 +105,18 @@ class JarvisApp:
                         fsx_server.build(self.broker),
                         osctl_server.build(self.broker),
                         shell_server.build(self.broker)]
+        self.mcp = MCPBridge(self.broker,
+                             config.audit_path.parent / "mcp_servers.json")
+        try:
+            report = self.mcp.start()
+            if report["servers"]:
+                self.servers.append(self.mcp.server)
+                self.audit.write("mcp_started", servers=report["servers"],
+                                 tools=report["tools"],
+                                 failures=report["failures"] or None)
+        except Exception as exc:  # noqa: BLE001 - a bad config must not stop Jarvis
+            self.mcp.failures["config"] = f"{type(exc).__name__}: {exc}"
+
         self.index = KnowledgeIndex(self._index_path(), embed=self._embed_fn())
         self.device = host()
         self.turn: TurnContext | None = None
@@ -209,6 +222,7 @@ def build_app(config: PolicyConfig | None = None,
                          "enabled": state.settings.autonomy.enabled,
                          "live_grants": len(state.broker.standing.active()),
                          "attended": state.broker.standing.attended},
+            "mcp": state.mcp.status(),
             "killswitch": state.killswitch.state().describe(),
             "pending_approval": bool(state.agent.pending),
         }
@@ -425,6 +439,15 @@ def build_app(config: PolicyConfig | None = None,
     def release_killswitch() -> dict[str, Any]:
         state.killswitch.release()
         return {"killswitch": state.killswitch.state().describe()}
+
+    @app.get("/api/mcp")
+    def mcp_status() -> dict[str, Any]:
+        """What external servers are connected, and what still needs a tier.
+
+        `needs_rules` is the number of discovered tools policy has no rule
+        for. Those cannot run — default_tier is never — so this is a to-do
+        list rather than a warning."""
+        return {**state.mcp.status(), "rules": state.mcp.missing_rules()}
 
     @app.get("/api/audit")
     def audit_tail(count: int = 40) -> dict[str, Any]:
