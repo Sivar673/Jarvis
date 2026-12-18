@@ -16,3 +16,7 @@ overlay/src-tauri/target/
 # but it carries local absolute paths and is personal to one checkout.
 # Untracked from Phase 5 onward; earlier commits still contain it.
 .claude/settings.local.json
+
+# Scratch area for trying Jarvis out. Inside a root on purpose; ignored
+# so test writes do not dirty the tree.
+sandbox/
