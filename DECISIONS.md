@@ -259,3 +259,73 @@ every project on the machine, and all of it reaches a third party on the
 first cloud turn. Anyone reading `profile.py` would otherwise reasonably
 assume the no-file-reads discipline implied a privacy boundary at the network
 too. It does not. It is an injection boundary.
+
+## D12 — The scan decides for itself what is too sensitive to send
+
+Rithish settled the privacy question in two parts. His profile may go to a
+hosted model — "it can have my information for now because I already give it
+a lot of my information" — but there must be a guardrail, and it must be
+automatic: "there should be like a way in the scan that automates, like that
+decides, hey, this is too important, I can't take this in."
+
+`sensitivity.py` is that guardrail. It judges short strings — names and
+values, never documents — against formats with a shape (Social Security
+numbers, Luhn-valid card numbers, IBANs, routing numbers, key prefixes) and a
+word list covering government identity, money, health, and recovery material.
+
+**It is not a model, and that is the point.** A classifier deciding what may
+go to a cloud provider must not need a cloud provider to decide, or the first
+thing it does with a Social Security number is send it somewhere to ask
+whether it may be sent. A local model would be slow on every fact and wrong
+unpredictably. Regular expressions and a word list are legible and testable,
+and they fail in a direction a person can reason about.
+
+**It over-withholds on purpose.** `react-banking-ui-clone` is withheld along
+with `Chase bank statements`. Losing a project name costs the model a little
+context; the opposite error puts a bank statement in a third party's logs.
+Those are not comparable and the asymmetry decides every close call.
+
+The first run against this machine withheld `toolchain.swift`, because
+`swift` was on the list as the banking code. It is the language too, and on a
+developer's machine the language wins. The bare word is gone and `swift-code`
+and `bic` took its place — a reminder that a word list is a judgement about a
+population, not a fact about a string.
+
+What is withheld is counted and the count is rendered as `profile.withheld`,
+so the user can see something was held back without the thing being disclosed
+to see it.
+
+Applied at two places: the walk filters project names before joining them,
+and `scan()` passes every fact from every collector through a final sieve.
+The second is not redundancy — it is what keeps the guarantee true for a
+collector written later by someone who never read this file.
+
+**Scope.** The scanner never opens a file, so this cannot and does not
+protect document retrieval, which is a separate path with its own untrusted
+-content handling. It covers what the scan puts in the profile.
+
+## D13 — Narrowing the tool list is for accuracy, never for safety
+
+The catalogue went from 5 tools to 46 and llama3.1:8b began answering "what
+is my git email?" with malformed JSON for unrelated tools. `tool_catalogue`
+now scores tools against the turn's text and shows the best 14 plus a pinned
+core; with no query it still returns everything.
+
+A tool left out of the list is **still callable**. Dispatch resolves names
+against every registered server, not against the rendered text, and the
+broker's tiers are untouched. This must never be mistaken for a way to keep a
+tool away from the model: it changes what is suggested, not what is
+permitted.
+
+A second cause mattered more. For a provider with native tool calling the
+schemas go through the API *and* the catalogue went into the prompt — the
+same 46 tools twice, in two notations. The prompt now carries only names and
+tiers for those providers, since the tier is the one thing a function schema
+does not express. That alone took the system prompt from 7369 to 3063
+characters.
+
+Neither fixed the model. With the profile at character 237 of its own prompt,
+llama3.1:8b still answers by calling a tool. Measured directly against
+Ollama, native tool calls arrive correctly in both streaming and
+non-streaming mode, so the plumbing is sound and the 8B model is the
+limitation.

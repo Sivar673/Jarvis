@@ -81,6 +81,20 @@ by default, and the few that bypass path checks are the nameable exception."""
 MAX_CONTEXT_CHUNKS = 5
 MAX_HISTORY_MESSAGES = 20
 
+MAX_TOOLS_SHOWN = 14
+"""How many relevance-matched tools reach the prompt, on top of the core."""
+
+CORE_TOOLS = frozenset({
+    "fs.read", "fs.list", "fs.search", "shell.run", "system.info",
+    "profile.show",
+})
+"""Always listed, whatever the question.
+
+Reading, looking around and the shell are the tools a turn reaches for when
+the question did not announce itself, and `profile.show` is here so "what do
+you know about me" is answerable without a keyword landing.
+"""
+
 SYSTEM_PROMPT = """You are Jarvis, a personal assistant running on the user's own computer.
 {profile}
 You can use tools. To call one, emit exactly this on its own line:
@@ -222,16 +236,80 @@ class Agent:
             })
         return out
 
-    def tool_catalogue(self) -> str:
-        lines = []
+    def tool_catalogue(self, query: str = "") -> str:
+        """The tools, narrowed to the ones this turn plausibly needs.
+
+        The catalogue grew from 5 tools to 46, and llama3.1:8b started
+        answering "what is my git email?" by emitting malformed JSON for
+        `gui_type_text` — a tool with nothing to do with the question. A
+        small model handed 46 definitions does not choose badly among them so
+        much as stop reading them.
+
+        **This changes what is suggested, never what is permitted.** Dispatch
+        resolves a tool name against every registered server, not against
+        this text, so a tool left out of the list is still callable if the
+        model names it and still refused if its tier says so. Narrowing the
+        prompt is an accuracy measure and not a security boundary, and it
+        must not be mistaken for one: nothing here may be relied on to keep a
+        tool away from the model.
+
+        With no query — `/api/status`, a test — the whole catalogue is
+        returned, because then there is nothing to be relevant to.
+        """
+        entries = []
         for name, server in sorted(self._servers.items()):
             spec = server._tools[name]
             tier, _ = self.broker.config.tier_for_tool(name, {})
             required = spec.schema.get("required", []) if spec.schema else []
-            lines.append(
-                f"- {name}({', '.join(required)}) [{tier.value}] "
-                f"{spec.description or ''}".rstrip())
-        return "\n".join(lines) or "- (none configured)"
+            line = (f"- {name}({', '.join(required)}) [{tier.value}] "
+                    f"{spec.description or ''}".rstrip())
+            entries.append((name, line, (spec.description or "").casefold()))
+
+        if not entries:
+            return "- (none configured)"
+
+        words = {w for w in re.findall(r"[a-z]{3,}", query.casefold())}
+        if not words:
+            return "\n".join(line for _name, line, _desc in entries)
+
+        def score(name: str, description: str) -> int:
+            parts = set(re.split(r"[._]", name.casefold()))
+            # A hit in the name is worth more than one in the prose: a
+            # description mentions "file" a dozen times for tools that are
+            # not what you want.
+            return 3 * len(words & parts) + sum(w in description for w in words)
+
+        ranked = sorted(entries, key=lambda e: -score(e[0], e[2]))
+        chosen = [e for e in ranked if score(e[0], e[2]) > 0][:MAX_TOOLS_SHOWN]
+        kept = {e[0] for e in chosen} | CORE_TOOLS
+
+        shown = [line for name, line, _d in entries if name in kept]
+        hidden = len(entries) - len(shown)
+        if hidden > 0:
+            # Said out loud, so a model that needs something unlisted asks
+            # for it rather than inventing a call from the names it can see.
+            shown.append(f"- ({hidden} more tools available — say what you "
+                         f"need and they will be listed)")
+        return "\n".join(shown)
+
+    def tool_summary(self, query: str = "") -> str:
+        """What the prompt says about tools, given what the API already said.
+
+        Native providers get names and tiers only — the tier is the one thing
+        the function schemas do not carry, and it is what lets the model say
+        "this needs your approval" before spending a turn on a call the
+        broker will stop. Text-protocol providers get the full catalogue,
+        because for them the prompt is the only channel there is.
+        """
+        if not self.provider.supports_tools:
+            return self.tool_catalogue(query)
+        lines = []
+        for name in sorted(self._servers):
+            tier, _ = self.broker.config.tier_for_tool(name, {})
+            lines.append(f"- {name} [{tier.value}]")
+        return ("The tools themselves are supplied through the API; these are\n"
+                "their names and what each one costs you in approvals:\n"
+                + "\n".join(lines))
 
     def profile(self, turn: TurnContext) -> str:
         """What Jarvis has learned about this user, ingested on the way in.
@@ -308,7 +386,15 @@ class Agent:
         seen_calls: list[str] = []
 
         knowledge, result.citations = self.retrieve(user_text, turn)
-        system = SYSTEM_PROMPT.format(tools=self.tool_catalogue(),
+        # A provider with native tool calling has already been handed every
+        # schema through the API. Repeating them as prompt text gives the
+        # model the same 46 tools twice in two different notations, and
+        # llama3.1:8b answered "what is my git email?" with
+        # `{"type":"function","name":"process_inspect","parameters{` — a
+        # hybrid of the two formats, in content rather than through the
+        # tool-call channel. One description of the tools, or the model
+        # splits the difference.
+        system = SYSTEM_PROMPT.format(tools=self.tool_summary(user_text),
                                       profile=self.profile(turn),
                                       knowledge=knowledge)
         self.history.append(Message("user", user_text))

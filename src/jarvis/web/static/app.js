@@ -219,12 +219,30 @@ $("skip-knowledge").addEventListener("click", () => showStep(3));
 $("finish").addEventListener("click", async () => {
   const autonomous = document.querySelector('input[name="mode"]:checked').value === "auto";
   await api.post("/api/settings", { onboarded: true });
+
+  // Learn about the user before the first turn, so the first answer already
+  // knows who it is talking to. Pressing Finish is the approval: see the
+  // endpoint's own note on why the confirm tier does not apply here.
+  // A scan that fails must not block setup — it can be re-run from chat.
+  let learned = null;
+  try {
+    learned = await api.post("/api/profile/scan", {});
+  } catch (err) {
+    learned = null;
+  }
   if (autonomous) {
     await api.post("/api/autonomy", { enabled: true, ttl_minutes: 60 });
   }
   await refresh();
   $("wizard").classList.add("hidden");
   $("chat").classList.remove("hidden");
+  if (learned && learned.facts) {
+    addMessage("system",
+      `Learned ${learned.facts} thing(s) about you from this machine` +
+      (learned.withheld
+        ? `, and held back ${learned.withheld} judged too sensitive to send.`
+        : "."));
+  }
   addMessage("system", autonomous
     ? "Autonomous mode is on for an hour. Anything that reads a web page or your documents will still ask."
     : "Ready. Jarvis will ask before it changes anything.");

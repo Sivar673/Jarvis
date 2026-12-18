@@ -78,6 +78,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from jarvis.sensitivity import assess, sieve
+
 __all__ = [
     "Fact",
     "ScanResult",
@@ -177,12 +179,19 @@ class ScanResult:
     seconds: float = 0.0
     exhausted: bool = False
     """True when the budget ran out. The profile is partial and says so."""
+    withheld: int = 0
+    """How many items the sensitivity sieve held back. Counted, never named."""
 
     def render(self) -> str:
         """The profile as it reaches a prompt: one fact a line, nothing else."""
         lines = [f.render() for f in self.facts]
         if self.exhausted:
             lines.append("profile.partial = scan hit its time budget")
+        if self.withheld:
+            # Named as a count so the user can see something was held back
+            # without the thing itself being disclosed to see it.
+            lines.append(f"profile.withheld = {self.withheld} item(s) judged "
+                         f"too sensitive to send")
         return "\n".join(lines)
 
     def by_key(self) -> dict[str, str]:
@@ -322,7 +331,7 @@ def _markers_in(folder: Path) -> list[str]:
     return found
 
 
-def _projects(home: Path, deadline: float) -> tuple[list[Fact], bool]:
+def _projects(home: Path, deadline: float) -> tuple[list[Fact], bool, int]:
     """Folders that look like code, by name and detected stack.
 
     Breadth-first to a shallow depth, because a project is almost always near
@@ -352,16 +361,17 @@ def _projects(home: Path, deadline: float) -> tuple[list[Fact], bool]:
                 queue.append((child, depth + 1))
 
     if not found:
-        return [], exhausted
+        return [], exhausted, 0
 
-    names = _clean(", ".join(name for name, _ in found))
+    kept, withheld = sieve([name for name, _ in found])
+    names = _clean(", ".join(kept))
     stacks = sorted({s for _, ss in found for s in ss})
     facts = [
         Fact("projects.count", str(len(found)), "home directory walk"),
         Fact("projects.names", names, "home directory walk"),
         Fact("projects.stacks", _clean(", ".join(stacks)), "marker files"),
     ]
-    return facts, exhausted
+    return facts, exhausted, withheld
 
 
 # -- the scan -------------------------------------------------------------
@@ -398,14 +408,30 @@ def scan(*, home: Path | None = None, budget: float = DEFAULT_BUDGET) -> ScanRes
 
     if time.monotonic() <= deadline:
         try:
-            project_facts, ran_out = _projects(home, deadline)
+            project_facts, ran_out, withheld = _projects(home, deadline)
             result.facts.extend(project_facts)
             result.exhausted = result.exhausted or ran_out
+            result.withheld += withheld
         except Exception:                            # noqa: BLE001
             result.skipped.append("projects")
     else:
         result.skipped.append("projects")
         result.exhausted = True
+
+    # The chokepoint. Every collector's output passes here, including ones
+    # written later that never thought about this, which is the only way a
+    # sieve stays true as the thing it guards grows. The walk filters names
+    # before joining them too — that is not redundancy, it is the difference
+    # between dropping one project and dropping the whole `projects.names`
+    # fact because one entry in it was a folder of tax returns.
+    kept = []
+    for fact in result.facts:
+        verdict = assess(fact.value)
+        if verdict.withhold:
+            result.withheld += 1
+            continue
+        kept.append(fact)
+    result.facts = kept
 
     result.seconds = round(time.monotonic() - started, 3)
     return result

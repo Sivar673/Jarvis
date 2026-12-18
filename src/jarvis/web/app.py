@@ -50,6 +50,7 @@ from jarvis.servers import osctl as osctl_server
 from jarvis.servers import perceive as perceive_server
 from jarvis.servers.mcpbridge import MCPBridge
 from jarvis.servers import shell as shell_server
+from jarvis.profile import scan
 from jarvis.settings import Settings
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -393,6 +394,34 @@ def build_app(config: PolicyConfig | None = None,
                          "text": outcome.text[:2000]}}
 
     # -- autonomy and the kill switch --------------------------------------
+
+    @app.post("/api/profile/scan")
+    def profile_scan() -> dict[str, Any]:
+        """Run the first-run scan. Called by the setup wizard, and by hand.
+
+        `profile.scan` is confirm-tier and on `NEVER_AUTOMATIC`, and that is
+        about the *model*: nothing it infers should be able to start a walk of
+        the whole home directory. This path is the user pressing Finish in
+        their own setup wizard, which is the approval — the same reason
+        `/api/autonomy` can turn on autonomous mode without prompting for a
+        second confirmation of the click that asked for it.
+
+        It is still recorded. The scan is anchored in the audit chain like any
+        other consequential act, so "when did Jarvis read my disk" has an
+        answer that does not depend on remembering.
+        """
+        turn = state.turn or state.new_turn()
+        result = scan()
+        path = introspect_server._store(state.broker, result)
+        state.broker.chain.anchor(
+            "profile_scan", turn,
+            facts=len(result.facts), withheld=result.withheld,
+            seconds=result.seconds, exhausted=result.exhausted,
+            path=str(path),
+        )
+        return {"facts": len(result.facts), "withheld": result.withheld,
+                "seconds": result.seconds, "exhausted": result.exhausted,
+                "skipped": result.skipped}
 
     @app.post("/api/autonomy")
     def autonomy(request: AutonomyRequest) -> dict[str, Any]:
