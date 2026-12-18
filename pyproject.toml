@@ -30,6 +30,20 @@ dependencies = [
     "pypdf>=4.0",              # PDF ingest (rag/documents.py)
     "psutil>=5.9",           # process and system tools (servers/osctl.py)
     "send2trash>=1.8",       # fs.delete goes to the Trash, not oblivion
+    # Perception and synthetic input (osadapter/macos.py). Quartz carries
+    # CGEvent and the display geometry, ApplicationServices the accessibility
+    # API, Cocoa the running-application list. Declared rather than left
+    # transitive: Quartz happened to be present already because the voice
+    # extra pulls it in, which is exactly how a dependency goes missing the
+    # day somebody installs without that extra.
+    # Every pyobjc-framework-* requires this, so it was arriving transitively
+    # and the guard's old KNOWN_INDIRECT entry excused it from the check.
+    # voice/tts.py imports CoreFoundation directly, so it is declared
+    # directly.
+    "pyobjc-core>=10.0 ; sys_platform == 'darwin'",
+    "pyobjc-framework-Quartz>=10.0 ; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices>=10.0 ; sys_platform == 'darwin'",
+    "pyobjc-framework-Cocoa>=10.0 ; sys_platform == 'darwin'",
 ]
 
 [project.scripts]

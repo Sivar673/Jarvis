@@ -42,8 +42,10 @@ from jarvis.llm import ProviderConfig, build_provider, known_providers
 from jarvis.provenance import TurnContext
 from jarvis.rag import KnowledgeIndex, load_document, load_folder
 from jarvis.servers import fs as fs_server
+from jarvis.servers import control as control_server
 from jarvis.servers import fsx as fsx_server
 from jarvis.servers import osctl as osctl_server
+from jarvis.servers import perceive as perceive_server
 from jarvis.servers.mcpbridge import MCPBridge
 from jarvis.servers import shell as shell_server
 from jarvis.settings import Settings
@@ -104,6 +106,8 @@ class JarvisApp:
         self.servers = [fs_server.build(self.broker),
                         fsx_server.build(self.broker),
                         osctl_server.build(self.broker),
+                        perceive_server.build(self.broker),
+                        control_server.build(self.broker),
                         shell_server.build(self.broker)]
         self.mcp = MCPBridge(self.broker,
                              config.audit_path.parent / "mcp_servers.json")

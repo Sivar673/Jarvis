@@ -40,6 +40,13 @@ Three things are not parameters and have no "off":
 so it reaches the filesystem without self-protection, containment or the deny
 patterns — the README has called it the largest hole in the layer since Phase
 2. A mode that granted it from a dropdown would hand that hole to a dropdown.
+
+Synthetic input — every `gui.*` verb that clicks, drags or types — is
+withheld on the same grounds and was added when those tools arrived. A click
+on "Send" and a keystroke of `cmd+delete` reach the whole machine without
+passing a single path check, which makes the mouse a strictly wider hole than
+the shell: the shell at least appears in the audit log as a command somebody
+could read afterwards. See servers/control.py.
 """
 
 from __future__ import annotations
@@ -73,7 +80,25 @@ class Mode(enum.Enum):
         return self.value.upper()
 
 
-NEVER_AUTOMATIC: frozenset[str] = frozenset({"shell.run"})
+NEVER_AUTOMATIC: frozenset[str] = frozenset({
+    "shell.run",
+    # Synthetic input, for the same reason as shell: it reaches past every
+    # check the broker performs. `fs.delete` resolves its path, tests it
+    # against the roots, refuses the credential patterns and names the file in
+    # the log. `gui.hotkey("cmd+delete")` trashes whatever Finder had
+    # selected, and Jarvis neither knows nor can know what that was. A
+    # keyboard and a mouse are the union of every capability on the machine,
+    # and no policy written at the tool layer narrows them.
+    #
+    # `gui.scroll` is absent on purpose: it is auto-tier, cannot activate a
+    # control, and this list only governs confirm-tier tools anyway.
+    "gui.click",
+    "gui.double_click",
+    "gui.right_click",
+    "gui.drag",
+    "gui.type_text",
+    "gui.hotkey",
+})
 """Tools no mode will ever grant, whatever their tier says.
 
 A denylist, which is usually the wrong shape — it is right here because the

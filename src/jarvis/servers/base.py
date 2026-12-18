@@ -152,6 +152,9 @@ class ToolSpec:
     channel: Channel
     path_args: tuple[str, ...] = ()
     writes: bool = False
+    redact_args: tuple[str, ...] = ()
+    """Args whose values must not reach the audit log. See broker.ToolRequest."""
+
     description: str = ""
     schema: dict[str, Any] = field(default_factory=dict)
 
@@ -211,6 +214,7 @@ class ToolServer:
         channel: Channel,
         path_args: tuple[str, ...] = (),
         writes: bool = False,
+        redact_args: tuple[str, ...] = (),
         description: str = "",
         schema: dict[str, Any] | None = None,
     ) -> Callable[[ToolBody], ToolBody]:
@@ -224,6 +228,7 @@ class ToolServer:
                 channel=channel,
                 path_args=path_args,
                 writes=writes,
+                redact_args=redact_args,
                 description=description,
                 schema=schema or {},
             )
@@ -274,6 +279,7 @@ class ToolServer:
             origin=origin,
             path_args=spec.path_args,
             writes=spec.writes,
+            redact_args=spec.redact_args,
             tainted_args=tainted_args,
         )
 

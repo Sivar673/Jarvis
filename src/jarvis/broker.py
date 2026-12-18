@@ -42,6 +42,7 @@ Every branch writes an audit record before returning, including the denials.
 
 from __future__ import annotations
 
+import hashlib
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -85,6 +86,26 @@ class ToolRequest:
     tainted_args: frozenset[str] = frozenset()
     """Args whose values came from untrusted content. See provenance.py."""
 
+    redact_args: tuple[str, ...] = ()
+    """Names of args whose *values* must not reach the audit log.
+
+    Declared by the tool spec, not guessed from the key name. `audit._redact`
+    already masks anything called `password` or `token`, which covers the
+    arguments that announce themselves; this covers the ones that do not.
+
+    There is currently one: `gui.type_text`'s payload. Synthetic typing is the
+    only tool whose argument is by definition "whatever is about to be entered
+    into a field", and Jarvis cannot know whether that field is a search box
+    or a password prompt. Logging it verbatim would make ~/Jarvis/audit.jsonl
+    a transcript of every keystroke Jarvis ever sent.
+
+    What is logged instead is the length and a digest, so "what did it type?"
+    is still answerable against a candidate string — you can prove the log
+    matches a value you already hold, without the log holding it for you. The
+    user still sees the full text in the approval prompt, which is where
+    content is meant to be checked. See audit.py and servers/control.py.
+    """
+
     glob_args: tuple[str, ...] = ()
     """Names of args holding patterns that expand to a set of paths.
 
@@ -92,6 +113,27 @@ class ToolRequest:
     what enters `resolved_args`, the digest and the prompt. See resolution.py:
     an argument that expands after the user has answered is an argument the
     user did not approve."""
+
+
+def _mask(args: dict[str, Any], redact: tuple[str, ...]) -> dict[str, Any]:
+    """Replace declared-secret values with their length and digest.
+
+    Not deletion: an absent key reads as "the tool was called without it",
+    which is a different and misleading fact. A masked key says the argument
+    was there, how big it was, and lets anyone holding a candidate value
+    prove it was the one used.
+    """
+    if not redact:
+        return args
+    masked = dict(args)
+    for key in redact:
+        if key not in masked:
+            continue
+        raw = masked[key]
+        text = raw if isinstance(raw, str) else str(raw)
+        fingerprint = hashlib.sha256(text.encode()).hexdigest()[:16]
+        masked[key] = f"<{len(text)} chars, sha256:{fingerprint}>"
+    return masked
 
 
 _MINT = object()
@@ -262,7 +304,11 @@ class Broker:
                 tool=request.tool,
                 # The frozen form, not the caller's. If they differ, the log
                 # should say what was decided about.
-                args=frozen if late is None else {k: str(v) for k, v in request.args.items()},
+                args=_mask(
+                    frozen if late is None
+                    else {k: str(v) for k, v in request.args.items()},
+                    request.redact_args,
+                ),
                 origin=request.origin.value,
                 turn=turn.turn_id,
                 tainted=turn.is_tainted or args_tainted,

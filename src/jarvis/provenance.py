@@ -73,6 +73,23 @@ class Channel(enum.Enum):
     BROWSER_DOM = "browser_dom"
     EMAIL = "email"
     TOOL_RESULT = "tool_result"
+    SCREEN = "screen"
+    """What is on the display: captured pixels, or the accessibility tree.
+
+    Its own channel rather than TOOL_RESULT because of who controls it.
+    Every other channel names a thing Jarvis went and fetched — a path, a
+    URL, a command. The screen is whatever happens to be in front of the
+    user: a web page they opened, a notification that arrived mid-turn, a
+    Slack message from someone else. Jarvis does not choose the content and
+    cannot name its origin, so the locator can only say which display or
+    which application it came from.
+
+    That makes it the least attributable untrusted channel there is, which is
+    exactly why it gets a name of its own in the approval prompt. "A file you
+    read says to do this" and "something on your screen says to do this" are
+    different sentences, and the user should get the right one.
+    """
+
     MEMORY = "memory"
     """Content recalled from the durable store. Untrusted like any other
     channel — what makes it different is *when* it was untrusted. See

@@ -750,13 +750,32 @@ def test_destructiveness_is_judged_on_the_tool_name_not_its_arguments(v1):
 # something else in pyproject pulls this in, and a wrong claim should be
 # wrong in a readable way.
 KNOWN_INDIRECT = {
-    "sklearn": "the import name of scikit-learn",
     "torch": "pulled in by silero-vad, in the voice extra",
-    "avfoundation": "pyobjc-framework-AVFoundation, voice extra, macOS only",
-    "corefoundation": "pyobjc-core, under the same extra",
+}
+
+# Import name -> the distribution that provides it, where the two differ.
+#
+# This started as more KNOWN_INDIRECT entries, and that was wrong in a way
+# worth recording: `avfoundation` sat in the indirect list while being a
+# declared dependency, so the guard would have stayed green if somebody
+# deleted it from pyproject. Calling it indirect excused it from the check
+# instead of satisfying the check. An alias is the honest shape — it still
+# asserts that *something* declared provides the import, which is the whole
+# point of the test.
+#
+# pyobjc is the reason this is needed at all: one distribution per Apple
+# framework, each publishing a module under the framework's own name, so
+# nothing about `pyobjc-framework-Quartz` resembles `import Quartz`.
+IMPORT_ALIASES = {
+    "sklearn": "scikit-learn",
     "objc": "pyobjc-core",
-    "win32api": "pywin32, Windows only",
-    "win32gui": "pywin32, Windows only",
+    "corefoundation": "pyobjc-core",
+    "quartz": "pyobjc-framework-Quartz",
+    "appkit": "pyobjc-framework-Cocoa",
+    "applicationservices": "pyobjc-framework-ApplicationServices",
+    "avfoundation": "pyobjc-framework-AVFoundation",
+    "win32api": "pywin32",
+    "win32gui": "pywin32",
 }
 
 
@@ -801,6 +820,13 @@ def test_every_third_party_import_is_declared_as_a_dependency():
                 if top in stdlib or top in required:
                     continue
                 if top in KNOWN_INDIRECT:
+                    continue
+                alias = IMPORT_ALIASES.get(top)
+                if alias and alias.replace("-", "_").casefold() in required:
+                    continue
+                if alias:
+                    missing.setdefault(
+                        top, f"{source.relative_to(repo)} — needs {alias}")
                     continue
                 missing.setdefault(top, str(source.relative_to(repo)))
 
