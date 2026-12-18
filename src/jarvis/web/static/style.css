@@ -144,3 +144,46 @@ h2 { font-family: var(--font-hud); font-size: 14px; letter-spacing: 0.1em;
 @media (min-width: 940px) {
   #composer { position: sticky; padding: 12px 0; max-width: 900px; margin: 0 auto; }
 }
+
+/* -- phone -----------------------------------------------------------
+ *
+ * The same page, installed from the browser. Not a separate client: a
+ * second codebase for the phone is a second place for the approval dialog
+ * to drift from the broker's prompt, which is the one thing it must never
+ * do. What changes on a narrow screen is density and reach, not behaviour.
+ */
+@media (max-width: 720px) {
+  #bar { gap: 6px; padding: 9px 0; }
+  #brand { font-size: 11px; letter-spacing: 0.14em; }
+  /* Hide the separator with the subtitle it separates, or the brand reads
+     as "J.A.R.V.I.S //" with nothing after it. */
+  #brand-sub, #brand .sep { display: none; }
+  #bar .hud-label { font-size: 9px; }
+  .hud-select { font-size: 9px; padding: 5px 6px; }
+  #bar .hud-button { padding: 6px 10px; font-size: 11px; }
+
+  /* Thumb-first: the Core is the primary control, so it gets the space. */
+  #core-stage { padding: 14px 0 2px; }
+  .msg { max-width: 100%; }
+  .tool { font-size: 10px; max-height: 9em; }
+
+  /* An approval on a phone fills the screen. It is the only thing that
+     matters while it is up, and a card competing with a transcript behind
+     it is a card people dismiss by reflex. */
+  #approval {
+    position: fixed; inset: auto 0 0 0; z-index: 30;
+    max-height: 82vh; margin: 0;
+    padding: 18px 16px calc(18px + env(safe-area-inset-bottom));
+    border-left: none !important; border-right: none !important;
+    border-bottom: none !important;
+  }
+  #approval .row { gap: 10px; }
+  /* 44px is the smallest reliable touch target; an Approve button smaller
+     than that is one people miss and press twice. */
+  #approval .hud-button { flex: 1; min-height: 46px; font-size: 13px; }
+}
+
+@media (display-mode: standalone) {
+  /* Installed, so there is no browser chrome above the bar. */
+  #bar { padding-top: calc(9px + env(safe-area-inset-top)); }
+}

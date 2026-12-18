@@ -33,7 +33,9 @@
 //! not a keypress the window sees**, and typed approval goes through a field
 //! that is focused only on an explicit click.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
@@ -43,14 +45,92 @@ use tauri::{AppHandle, Emitter, Manager};
 #[derive(Clone, Serialize)]
 struct Wire(serde_json::Value);
 
+/// How the overlay reaches the broker.
+///
+/// A unix socket where there is one, TCP on loopback where there is not.
+/// That is not a cosmetic difference and it should not be read as one: the
+/// unix socket is `0600`, so the kernel refuses any other uid before a byte
+/// is read, and a loopback TCP port is reachable by **every process running
+/// on the machine**. The Windows path therefore leans entirely on the
+/// handshake rather than on the transport, which is the same gap Phase 5's
+/// device identity exists to close and has not closed yet.
+///
+/// Selected by the shape of the address — `host:port` is TCP, anything else
+/// is a path — so one environment variable configures both.
+enum BrokerStream {
+    #[cfg(unix)]
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl BrokerStream {
+    fn connect(address: &str) -> std::io::Result<Self> {
+        if let Some((host, port)) = address.rsplit_once(':') {
+            if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() {
+                return Ok(Self::Tcp(TcpStream::connect((host, port.parse::<u16>()
+                    .map_err(|_| std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput, "bad port"))?))?));
+            }
+        }
+        #[cfg(unix)]
+        {
+            return Ok(Self::Unix(UnixStream::connect(address)?));
+        }
+        #[cfg(not(unix))]
+        {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "this platform has no unix sockets; set JARVIS_BROKER_SOCKET \
+                 to host:port",
+            ))
+        }
+    }
+
+    fn try_clone(&self) -> std::io::Result<Self> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => Ok(Self::Unix(stream.try_clone()?)),
+            Self::Tcp(stream) => Ok(Self::Tcp(stream.try_clone()?)),
+        }
+    }
+}
+
+impl Read for BrokerStream {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.read(buffer),
+            Self::Tcp(stream) => stream.read(buffer),
+        }
+    }
+}
+
+impl Write for BrokerStream {
+    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.write(buffer),
+            Self::Tcp(stream) => stream.write(buffer),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.flush(),
+            Self::Tcp(stream) => stream.flush(),
+        }
+    }
+}
+
 /// The connection to the broker. One writer, guarded; the reader owns its half.
 struct Broker {
-    writer: Mutex<UnixStream>,
+    writer: Mutex<BrokerStream>,
 }
 
 impl Broker {
-    fn connect(path: &str) -> std::io::Result<(Arc<Self>, UnixStream)> {
-        let stream = UnixStream::connect(path)?;
+    fn connect(path: &str) -> std::io::Result<(Arc<Self>, BrokerStream)> {
+        let stream = BrokerStream::connect(path)?;
         let reader = stream.try_clone()?;
         Ok((
             Arc::new(Self {
@@ -74,7 +154,7 @@ impl Broker {
 /// events matter or rewriting their payloads, the overlay would have become a
 /// place where the meaning of an approval can change — which is exactly what
 /// the broker-origin rule exists to prevent.
-fn pump_events(app: AppHandle, reader: UnixStream) {
+fn pump_events(app: AppHandle, reader: BrokerStream) {
     let reader = BufReader::new(reader);
     for line in reader.lines() {
         let Ok(line) = line else { break };

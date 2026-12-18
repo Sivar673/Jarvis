@@ -807,3 +807,73 @@ def test_every_third_party_import_is_declared_as_a_dependency():
     assert not missing, (
         "imported but not declared in pyproject.toml: "
         + ", ".join(f"{k} ({v})" for k, v in sorted(missing.items())))
+
+
+# -- the shared design system -----------------------------------------------
+
+
+def test_the_website_ships_the_same_tokens_and_arccore_as_the_app():
+    """The website is a separate static deployment, so it cannot import from
+    the app's static directory at runtime — the files are copied. A copy is
+    exactly the thing the token file's own comment warns about ("a palette
+    that exists in four places is four palettes within a month"), so the copy
+    is checked rather than trusted.
+    """
+    repo = Path(__file__).resolve().parents[1]
+    for name, source in (
+        ("tokens.css", repo / "src/jarvis/web/static/hud/tokens.css"),
+        ("arccore.js", repo / "src/jarvis/web/static/hud/arccore.js"),
+    ):
+        mirrored = repo / "website" / name
+        assert mirrored.exists(), f"website/{name} is missing"
+        assert mirrored.read_bytes() == source.read_bytes(), (
+            f"website/{name} has drifted from {source.relative_to(repo)}; "
+            f"re-copy it rather than editing one side")
+
+
+def test_every_surface_uses_the_hud_palette():
+    """One void, one arc cyan, one amber, one crimson — and no survivors of
+    the old palette, which is how two design systems end up in one app."""
+    repo = Path(__file__).resolve().parents[1]
+    tokens = (repo / "src/jarvis/web/static/hud/tokens.css").read_text()
+    for value in ("#03070D", "#38E0FF", "#FFB020", "#FF3B4E"):
+        assert value in tokens, f"{value} is not in the token file"
+
+    stale = ("#15161a", "#1d1f25", "#d8a657")
+    for path in (repo / "src/jarvis/web/static/style.css",
+                 repo / "website/site.css"):
+        text = path.read_text()
+        for colour in stale:
+            assert colour not in text, (
+                f"{path.name} still contains {colour} from the pre-HUD palette")
+
+
+def test_the_pwa_manifest_matches_the_hud_canvas():
+    repo = Path(__file__).resolve().parents[1]
+    manifest = json.loads(
+        (repo / "src/jarvis/web/static/manifest.webmanifest").read_text())
+    assert manifest["background_color"] == "#03070D"
+    assert manifest["theme_color"] == "#03070D"
+    page = (repo / "src/jarvis/web/static/index.html").read_text()
+    assert 'content="#03070D"' in page
+
+
+def test_the_arc_core_covers_every_state_the_ui_can_be_in():
+    """A state the backend can report and the Core cannot show is a ring
+    that lies."""
+    repo = Path(__file__).resolve().parents[1]
+    source = (repo / "src/jarvis/web/static/hud/arccore.js").read_text()
+    for state in ("IDLE", "LISTENING", "THINKING", "EXECUTING",
+                  "AWAITING_APPROVAL", "KILL_SWITCH"):
+        assert f"{state}:" in source, f"ArcCore has no {state} state"
+
+
+def test_the_website_has_no_saas_clichés():
+    """The brief banned a specific aesthetic by name. Blunt check, and blunt
+    is right: these creep back in one gradient at a time."""
+    repo = Path(__file__).resolve().parents[1]
+    for path in (repo / "website/site.css", repo / "website/index.html"):
+        text = path.read_text().casefold()
+        for banned in ("purple", "violet", "indigo", "rounded-2xl",
+                       "blur(80px)", "blur(100px)"):
+            assert banned not in text, f"{path.name} contains {banned!r}"
