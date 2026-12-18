@@ -14,8 +14,14 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref }}-${{ github.sha }}
+  # Deliberately NOT cancel-in-progress on the ref. The Windows cargo job
+  # compiles the whole Tauri dependency tree and there is no warm cache until
+  # one run finishes — so cancelling the previous run on every push meant it
+  # never finished once, and the Windows verdict this matrix exists to
+  # produce was never produced. Keyed by SHA, so a re-run of the same commit
+  # still supersedes itself.
+  cancel-in-progress: false
 
 jobs:
   python-macos:
