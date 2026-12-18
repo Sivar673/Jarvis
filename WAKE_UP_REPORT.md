@@ -116,8 +116,8 @@ Windows machine reports what breaks instead of me asserting it from a Mac.
 | `python · macos` | **green** |
 | `cargo check · macos` | **green** |
 | `static · js + config` | **green** |
-| `python · windows` | red — the readiness report, expected |
-| `cargo check · windows` | was red; fix pushed, verdict pending |
+| `cargo check · windows` | **green** — the transport fix worked |
+| `python · windows` | red, and now precisely |
 
 GitHub's log download needs admin rights that this machine's token does not
 have, and annotations said only "exit code 1". So the workflow now **emits
@@ -134,6 +134,20 @@ builds the Broker in-process, and marked it not-blocking — while the Rust
 overlay sat squarely on it. The audit looked at one of the two languages.
 Now a real `BrokerStream` enum over Unix and TCP, not a stub.
 
+With the import step annotating too, the Windows Python failure is now one
+sentence rather than "exit code 1":
+
+```
+ImportError: jarvis executors require dir_fd support in os.open; without it
+the component-wise O_NOFOLLOW walk is impossible and the TOCTOU gap cannot
+be closed. Refusing
+```
+
+That is `safeio.py` refusing to load rather than degrading quietly — the
+guard working exactly as written, on the platform it was written to catch.
+It is also the single blocker between here and Windows support, and it is
+now stated by a Windows machine instead of predicted by me.
+
 CI also caught, twice, that `pyproject.toml` was missing dependencies the
 code imports — `pip install -e .` produced a package that could not start.
 There is now a test that walks every import and asserts it is declared.
@@ -147,8 +161,9 @@ and all of `browser.*` (Playwright) are **not built**. The OS adapter layer
 they plug into is, with macOS and Windows implementations of the application
 and window verbs.
 
-**Windows is unproven.** The adapter is written and has never executed
-anywhere. `safeio`'s dir-fd walk — the TOCTOU-safe file layer every
+**Windows: Rust builds, Python does not.** `cargo check` passes on
+`windows-latest`. The Python package refuses to import, for one reason —
+`safeio`'s dir-fd walk — the TOCTOU-safe file layer every
 filesystem tool depends on — is still POSIX-only, and path containment does
 not handle drive letters, UNC or reserved names. This is the largest
 remaining piece and it is security-critical.
