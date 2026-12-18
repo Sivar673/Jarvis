@@ -118,6 +118,16 @@ class Ingested:
     ok: bool
     text: str
     source: TaintSource
+    refusal: str = ""
+    """Why this was refused, as a category: "approval", "denied", or "".
+
+    `dispatch` ingests refusals rather than raising them, which is correct —
+    the refusal text quotes tool arguments and belongs in the transcript like
+    any other observation. But it left callers with no way to tell "the user
+    must approve this" from "policy forbids this" except by matching on the
+    message string, and a UI that decides whether to show an approval dialog
+    by `str.startswith` breaks the first time a message is reworded."""
+
     _mint: Any = None
 
     def __post_init__(self) -> None:
@@ -277,10 +287,12 @@ class ToolServer:
         except (ApprovalRequired, Denied) as exc:
             # Ingested, because the refusal text quotes tool arguments —
             # attacker-supplied paths included — and it is about to enter the
-            # model's context like any other observation.
+            # model's context like any other observation. The *category* is
+            # carried structurally so a caller does not have to parse the text.
             return self._ingest(
                 turn, spec=spec, name=name, grant_id="-", ok=False,
                 text=f"refused: {exc}",
+                refusal="approval" if isinstance(exc, ApprovalRequired) else "denied",
             )
 
         raw, ok = self._run(spec, grant)
@@ -324,6 +336,7 @@ class ToolServer:
         grant_id: str,
         ok: bool,
         text: str,
+        refusal: str = "",
     ) -> Ingested:
         """The one place a TaintSource is minted for a tool result."""
         if len(text) > MAX_RESULT_BYTES:
@@ -336,6 +349,7 @@ class ToolServer:
             ok=ok,
             text=text,
             source=source,
+            refusal=refusal,
             _mint=_INGEST_MINT,
         )
 

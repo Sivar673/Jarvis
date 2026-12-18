@@ -1,0 +1,129 @@
+"""User-facing app settings: which model, how autonomous, what is indexed.
+
+Deliberately *not* in policy.toml. That file is the permission ground truth
+and is protected from every tool; this one holds preferences and API keys and
+changes whenever the user clicks something in the wizard. Mixing them would
+mean either the wizard can rewrite policy, or the user cannot change their
+model without editing a protected file. Neither is acceptable, so they are two
+files with two different protections:
+
+    policy.toml      permissions. Protected: no tool may modify it.
+    settings.json    preferences and keys. Secret: no tool may read it either,
+                     because it holds API keys.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+DEFAULT_SETTINGS_PATH = Path(
+    os.environ.get("JARVIS_SETTINGS", Path.home() / "Jarvis" / "settings.json")
+)
+
+
+@dataclass
+class AutonomySettings:
+    """See DECISIONS.md D2. This widens tiers; it never disables approval."""
+
+    enabled: bool = False
+    """Off by default, and off is the honest default: the brief's "Autonomous
+    Mode" is the dangerous half of the toggle, so it is opt-in."""
+
+    auto_tier_ceiling: str = "auto"
+    """The highest tier that runs without a prompt. `auto` means the normal
+    posture. Set to `confirm` and confirm-tier calls stop prompting — within
+    every limit below. It can never reach `never`."""
+
+    path_prefix: str = ""
+    """When set, the widening only applies to calls under this path."""
+
+    ttl_minutes: int = 60
+    """Autonomy expires. A permanent grant is one nobody remembers making."""
+
+    max_actions: int = 25
+    """Hard stop per session. Bounds a model that loops."""
+
+
+@dataclass
+class RagSettings:
+    enabled: bool = True
+    use_embeddings: bool = False
+    embed_model: str = "nomic-embed-text"
+    top_k: int = 5
+    min_score: float = 0.02
+    indexed_paths: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Settings:
+    provider: str = "echo"
+    model: str = ""
+    api_key: str = ""
+    base_url: str = ""
+    temperature: float = 0.7
+    max_tokens: int = 2048
+
+    onboarded: bool = False
+    """False until the wizard completes. Drives first-launch routing."""
+
+    autonomy: AutonomySettings = field(default_factory=AutonomySettings)
+    rag: RagSettings = field(default_factory=RagSettings)
+
+    path: Path = field(default=DEFAULT_SETTINGS_PATH, repr=False)
+
+    # -- persistence -----------------------------------------------------
+
+    @staticmethod
+    def load(path: Path | None = None) -> "Settings":
+        path = Path(path or DEFAULT_SETTINGS_PATH).expanduser()
+        if not path.exists():
+            return Settings(path=path)
+        try:
+            raw = json.loads(path.read_text())
+        except (json.JSONDecodeError, OSError):
+            # A corrupt settings file must not stop Jarvis from starting —
+            # the user would have no UI left to fix it from.
+            return Settings(path=path)
+        autonomy = AutonomySettings(**{
+            k: v for k, v in (raw.get("autonomy") or {}).items()
+            if k in AutonomySettings.__dataclass_fields__})
+        rag = RagSettings(**{
+            k: v for k, v in (raw.get("rag") or {}).items()
+            if k in RagSettings.__dataclass_fields__})
+        known = {k: v for k, v in raw.items()
+                 if k in Settings.__dataclass_fields__
+                 and k not in ("autonomy", "rag", "path")}
+        return Settings(**known, autonomy=autonomy, rag=rag, path=path)
+
+    def save(self) -> None:
+        """0600 from creation. It holds API keys."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {k: v for k, v in asdict(self).items() if k != "path"}
+        blob = json.dumps(payload, indent=2, sort_keys=True, default=str)
+        fd = os.open(self.path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, blob.encode())
+        finally:
+            os.close(fd)
+
+    # -- views -----------------------------------------------------------
+
+    def redacted(self) -> dict[str, Any]:
+        """Safe for the UI, the event stream and the log."""
+        payload = {k: v for k, v in asdict(self).items() if k not in ("path", "api_key")}
+        payload["has_api_key"] = bool(self.api_key)
+        return payload
+
+    def provider_config(self):
+        from jarvis.llm import ProviderConfig
+
+        return ProviderConfig(
+            name=self.provider, model=self.model, api_key=self.api_key,
+            base_url=self.base_url, temperature=self.temperature,
+            max_tokens=self.max_tokens,
+            extra={"embed_model": self.rag.embed_model},
+        )

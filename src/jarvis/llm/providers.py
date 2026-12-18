@@ -1,0 +1,289 @@
+"""The concrete providers: echo, ollama, groq, gemini, openrouter.
+
+Groq and OpenRouter both speak the OpenAI chat-completions shape, so they
+share an implementation and differ only in defaults. Gemini does not, and gets
+its own. Ollama is its own thing and is the one that needs no key.
+
+One rule throughout: **an API key never appears in an exception message.**
+Errors from here travel back through the ingest chokepoint into the model's
+own context, so a provider that quoted its request on failure would hand the
+key to the component this whole system exists to contain.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Iterator
+
+import httpx
+
+from jarvis.llm.base import (
+    Chunk,
+    LLMError,
+    Message,
+    Provider,
+    ProviderConfig,
+    key_from_env,
+    register,
+)
+
+TIMEOUT = httpx.Timeout(connect=5.0, read=120.0, write=10.0, pool=5.0)
+"""Long read, short connect. Generation legitimately takes a minute on a local
+7B model; a *connection* that takes more than five seconds means nothing is
+listening and the wizard should say so rather than hang."""
+
+
+@register("echo")
+class EchoProvider(Provider):
+    """No key, no network, no model. The default until one is configured.
+
+    It is not a mock — it ships, and it is what makes a fresh clone runnable.
+    It reflects the last user message plus a note about what it can see, which
+    is enough to prove the tool loop, retrieval and permissions all work.
+    """
+
+    name = "echo"
+    setup_hint = "Works immediately. Replace it with Ollama or a free API key for real answers."
+
+    def generate(self, messages: list[Message]) -> Iterator[Chunk]:
+        last = next((m for m in reversed(messages) if m.role == "user"), None)
+        context = [m for m in messages if m.role == "system"]
+        text = (
+            f"[echo provider] You said: {last.content if last else '(nothing)'}\n"
+            f"I can see {len(context)} system message(s) and "
+            f"{len(messages)} message(s) of history.\n"
+            f"Configure Ollama or a free API key in Settings for real answers."
+        )
+        for word in text.split(" "):
+            yield Chunk(word + " ")
+        yield Chunk("", done=True)
+
+
+@register("ollama")
+class OllamaProvider(Provider):
+    """A local model over HTTP. Free in the sense that matters most."""
+
+    name = "ollama"
+    needs_key = False
+    help_url = "https://ollama.com/download"
+    setup_hint = ("Install Ollama, then run:  ollama pull llama3.2  "
+                  "— no key, no quota, nothing leaves the machine.")
+
+    @property
+    def _base(self) -> str:
+        return (self.config.base_url or "http://127.0.0.1:11434").rstrip("/")
+
+    def available(self) -> tuple[bool, str]:
+        try:
+            response = httpx.get(f"{self._base}/api/tags", timeout=3.0)
+            response.raise_for_status()
+        except httpx.HTTPError:
+            return False, ("no Ollama server on " + self._base +
+                           " — install it from ollama.com and run `ollama serve`")
+        models = [m.get("name", "") for m in response.json().get("models", [])]
+        if not models:
+            return False, "Ollama is running but has no models; run `ollama pull llama3.2`"
+        if self.config.model and self.config.model not in models:
+            return False, (f"model {self.config.model!r} is not pulled; "
+                           f"available: {', '.join(models[:5])}")
+        return True, f"{len(models)} model(s) available"
+
+    def models(self) -> list[str]:
+        try:
+            response = httpx.get(f"{self._base}/api/tags", timeout=3.0)
+            response.raise_for_status()
+            return [m.get("name", "") for m in response.json().get("models", [])]
+        except httpx.HTTPError:
+            return []
+
+    def generate(self, messages: list[Message]) -> Iterator[Chunk]:
+        payload = {
+            "model": self.config.model or "llama3.2",
+            "messages": [m.to_wire() for m in messages],
+            "stream": True,
+            "options": {"temperature": self.config.temperature,
+                        "num_predict": self.config.max_tokens},
+        }
+        try:
+            with httpx.stream("POST", f"{self._base}/api/chat", json=payload,
+                              timeout=TIMEOUT) as response:
+                response.raise_for_status()
+                for line in response.iter_lines():
+                    if not line.strip():
+                        continue
+                    try:
+                        frame = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    piece = frame.get("message", {}).get("content", "")
+                    if piece:
+                        yield Chunk(piece)
+                    if frame.get("done"):
+                        yield Chunk("", done=True)
+                        return
+        except httpx.HTTPError as exc:
+            raise LLMError(f"Ollama request failed: {type(exc).__name__}",
+                           provider=self.name) from None
+        yield Chunk("", done=True)
+
+    def embed(self, text: str) -> list[float]:
+        """Used by the RAG index when embeddings are switched on."""
+        model = self.config.extra.get("embed_model", "nomic-embed-text")
+        try:
+            response = httpx.post(f"{self._base}/api/embeddings",
+                                  json={"model": model, "prompt": text},
+                                  timeout=TIMEOUT)
+            response.raise_for_status()
+        except httpx.HTTPError as exc:
+            raise LLMError(f"Ollama embedding failed: {type(exc).__name__}",
+                           provider=self.name) from None
+        return list(response.json().get("embedding", []))
+
+
+class _OpenAIShaped(Provider):
+    """Groq and OpenRouter. Same wire format, different defaults."""
+
+    env_names: tuple[str, ...] = ()
+    default_model = ""
+    default_base = ""
+    needs_key = True
+
+    def _key(self) -> str:
+        # Config first, env second — see key_from_env for why that order.
+        return self.config.api_key or key_from_env(*self.env_names)
+
+    def available(self) -> tuple[bool, str]:
+        if not self._key():
+            return False, f"no API key set (or ${self.env_names[0]})"
+        return True, "key present"
+
+    def generate(self, messages: list[Message]) -> Iterator[Chunk]:
+        key = self._key()
+        if not key:
+            raise LLMError(f"{self.name}: no API key configured",
+                           provider=self.name)
+        base = (self.config.base_url or self.default_base).rstrip("/")
+        payload = {
+            "model": self.config.model or self.default_model,
+            "messages": [m.to_wire() for m in messages],
+            "stream": True,
+            "temperature": self.config.temperature,
+            "max_tokens": self.config.max_tokens,
+        }
+        try:
+            with httpx.stream("POST", f"{base}/chat/completions", json=payload,
+                              headers={"Authorization": f"Bearer {key}"},
+                              timeout=TIMEOUT) as response:
+                if response.status_code >= 400:
+                    response.read()
+                    # Status only. The body can echo the request, key included.
+                    raise LLMError(
+                        f"{self.name} returned HTTP {response.status_code}",
+                        provider=self.name)
+                for line in response.iter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        yield Chunk("", done=True)
+                        return
+                    try:
+                        frame = json.loads(data)
+                    except json.JSONDecodeError:
+                        continue
+                    for choice in frame.get("choices", []):
+                        piece = choice.get("delta", {}).get("content") or ""
+                        if piece:
+                            yield Chunk(piece)
+        except httpx.HTTPError as exc:
+            raise LLMError(f"{self.name} request failed: {type(exc).__name__}",
+                           provider=self.name) from None
+        yield Chunk("", done=True)
+
+
+@register("groq")
+class GroqProvider(_OpenAIShaped):
+    name = "groq"
+    env_names = ("GROQ_API_KEY",)
+    default_model = "llama-3.3-70b-versatile"
+    default_base = "https://api.groq.com/openai/v1"
+    help_url = "https://console.groq.com/keys"
+    setup_hint = "Free tier, no card. Sign in at console.groq.com and create a key."
+
+
+@register("openrouter")
+class OpenRouterProvider(_OpenAIShaped):
+    name = "openrouter"
+    env_names = ("OPENROUTER_API_KEY",)
+    default_model = "meta-llama/llama-3.3-70b-instruct:free"
+    default_base = "https://openrouter.ai/api/v1"
+    help_url = "https://openrouter.ai/keys"
+    setup_hint = "Free tier. Models with a `:free` suffix cost nothing."
+
+
+@register("gemini")
+class GeminiProvider(Provider):
+    """Google's free tier. Its own wire format, so its own class."""
+
+    name = "gemini"
+    needs_key = True
+    help_url = "https://aistudio.google.com/apikey"
+    setup_hint = "Free tier. Get a key from Google AI Studio."
+
+    def _key(self) -> str:
+        return self.config.api_key or key_from_env("GEMINI_API_KEY",
+                                                   "GOOGLE_API_KEY")
+
+    def available(self) -> tuple[bool, str]:
+        if not self._key():
+            return False, "no API key set (or $GEMINI_API_KEY)"
+        return True, "key present"
+
+    def generate(self, messages: list[Message]) -> Iterator[Chunk]:
+        key = self._key()
+        if not key:
+            raise LLMError("gemini: no API key configured", provider=self.name)
+        model = self.config.model or "gemini-2.0-flash"
+        base = (self.config.base_url
+                or "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+
+        # Gemini keeps the system prompt outside the turn list.
+        system = "\n\n".join(m.content for m in messages if m.role == "system")
+        contents = [
+            {"role": "model" if m.role == "assistant" else "user",
+             "parts": [{"text": m.content}]}
+            for m in messages if m.role != "system"
+        ]
+        payload: dict = {
+            "contents": contents,
+            "generationConfig": {"temperature": self.config.temperature,
+                                 "maxOutputTokens": self.config.max_tokens},
+        }
+        if system:
+            payload["systemInstruction"] = {"parts": [{"text": system}]}
+
+        url = f"{base}/models/{model}:streamGenerateContent?alt=sse"
+        try:
+            with httpx.stream("POST", url, json=payload,
+                              headers={"x-goog-api-key": key},
+                              timeout=TIMEOUT) as response:
+                if response.status_code >= 400:
+                    response.read()
+                    raise LLMError(
+                        f"gemini returned HTTP {response.status_code}",
+                        provider=self.name)
+                for line in response.iter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    try:
+                        frame = json.loads(line[5:].strip())
+                    except json.JSONDecodeError:
+                        continue
+                    for candidate in frame.get("candidates", []):
+                        for part in candidate.get("content", {}).get("parts", []):
+                            if part.get("text"):
+                                yield Chunk(part["text"])
+        except httpx.HTTPError as exc:
+            raise LLMError(f"gemini request failed: {type(exc).__name__}",
+                           provider=self.name) from None
+        yield Chunk("", done=True)

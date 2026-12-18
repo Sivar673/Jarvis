@@ -239,3 +239,63 @@ def write_text(resolved: ResolvedPath, content: str) -> int:
         return written
     finally:
         os.close(fd)
+
+
+def list_dir(facts: "ResolvedPath", *, limit: int = 500) -> str:
+    """Directory entries, read through a dir fd opened with O_NOFOLLOW.
+
+    Same reasoning as `read_text`: the broker checked a resolved path, and
+    between that check and this call the final component could be swapped for
+    a symlink pointing somewhere else. Opening with O_NOFOLLOW and listing the
+    descriptor — rather than the path string — means a swap makes this fail
+    instead of quietly listing a directory nobody authorized.
+    """
+    import os
+
+    try:
+        fd = os.open(facts.resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY)
+    except NotADirectoryError:
+        raise IsADirectoryError(f"{facts.resolved} is not a directory") from None
+    except OSError as exc:
+        raise OSError(f"cannot list {facts.resolved}: {exc.strerror}") from None
+    try:
+        names = []
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                if len(names) >= limit:
+                    names.append(f"… truncated at {limit} entries")
+                    break
+                try:
+                    kind = "dir" if entry.is_dir(follow_symlinks=False) else "file"
+                    if entry.is_symlink():
+                        kind = "symlink"
+                except OSError:
+                    kind = "?"
+                names.append(f"{kind:7} {entry.name}")
+    finally:
+        os.close(fd)
+    return "\n".join(sorted(names)) or "(empty directory)"
+
+
+def stat_path(facts: "ResolvedPath") -> str:
+    """Type, size and mtime. Does not follow a final symlink."""
+    import os
+    import time
+
+    try:
+        info = os.lstat(facts.resolved)
+    except OSError as exc:
+        raise OSError(f"cannot stat {facts.resolved}: {exc.strerror}") from None
+    import stat as stat_module
+
+    if stat_module.S_ISDIR(info.st_mode):
+        kind = "directory"
+    elif stat_module.S_ISLNK(info.st_mode):
+        kind = "symlink"
+    elif stat_module.S_ISREG(info.st_mode):
+        kind = "file"
+    else:
+        kind = "special"
+    when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(info.st_mtime))
+    return (f"{facts.resolved}\n  type: {kind}\n  size: {info.st_size} bytes\n"
+            f"  modified: {when}\n  mode: {oct(info.st_mode)[-4:]}")

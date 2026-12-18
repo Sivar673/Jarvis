@@ -1,0 +1,134 @@
+"""The provider interface, and the registry that builds one from config.
+
+Deliberately small. A provider turns messages into streamed text and reports
+what it is; everything else — retrieval, tools, permissions — lives outside, so
+swapping Llama for Gemini changes one config line and nothing else.
+
+## Streaming is the interface, not an option
+
+`generate` yields chunks. A blocking call that returns a whole string would be
+simpler, and it would make the voice pipeline's overlap impossible: that
+pipeline starts speaking the first sentence while the rest is still being
+generated, and it cannot do that against a function that returns at the end.
+Providers that have no streaming endpoint fake it by yielding once, so the
+caller never has two code paths.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterator
+
+from jarvis.errors import JarvisError
+
+
+class LLMError(JarvisError):
+    """A provider failed. Carries the provider name so the UI can say which."""
+
+    def __init__(self, message: str, *, provider: str = ""):
+        super().__init__(message)
+        self.provider = provider
+
+
+@dataclass(frozen=True)
+class Message:
+    role: str
+    """system, user, or assistant."""
+
+    content: str
+
+    def to_wire(self) -> dict[str, str]:
+        return {"role": self.role, "content": self.content}
+
+
+@dataclass(frozen=True)
+class Chunk:
+    """One streamed fragment."""
+
+    text: str
+    done: bool = False
+
+
+@dataclass(frozen=True)
+class ProviderConfig:
+    name: str
+    model: str = ""
+    api_key: str = ""
+    """Never written to the audit log, never echoed in an error. Held in
+    memory and in the config file, which is 0600 and selfprotect-secret."""
+
+    base_url: str = ""
+    temperature: float = 0.7
+    max_tokens: int = 2048
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def redacted(self) -> dict[str, Any]:
+        """For logs and the UI. The key becomes a presence flag, not a value."""
+        return {"name": self.name, "model": self.model,
+                "base_url": self.base_url, "has_api_key": bool(self.api_key),
+                "temperature": self.temperature, "max_tokens": self.max_tokens}
+
+
+class Provider:
+    """Base class. Subclasses implement `generate` and `available`."""
+
+    name = "base"
+    needs_key = False
+    """True for hosted providers. Drives what the onboarding wizard asks for."""
+
+    help_url = ""
+    setup_hint = ""
+
+    def __init__(self, config: ProviderConfig):
+        self.config = config
+
+    def generate(self, messages: list[Message]) -> Iterator[Chunk]:
+        raise NotImplementedError
+
+    def available(self) -> tuple[bool, str]:
+        """(ready, why not). Called by the wizard to show a live status dot."""
+        return True, ""
+
+    def complete(self, messages: list[Message]) -> str:
+        """Collect a stream into a string. For tests and non-streaming callers."""
+        return "".join(chunk.text for chunk in self.generate(messages))
+
+
+_REGISTRY: dict[str, Callable[[ProviderConfig], Provider]] = {}
+
+
+def register(name: str) -> Callable[[type[Provider]], type[Provider]]:
+    def decorate(cls: type[Provider]) -> type[Provider]:
+        _REGISTRY[name] = cls
+        return cls
+
+    return decorate
+
+
+def known_providers() -> list[str]:
+    return sorted(_REGISTRY)
+
+
+def build_provider(config: ProviderConfig) -> Provider:
+    factory = _REGISTRY.get(config.name)
+    if factory is None:
+        raise LLMError(
+            f"unknown provider {config.name!r}; known: {', '.join(known_providers())}",
+            provider=config.name)
+    return factory(config)
+
+
+def key_from_env(*names: str) -> str:
+    """Read a key from the environment, first match wins.
+
+    Env is checked *after* the config file rather than before, so a key the
+    user typed into the wizard is not silently overridden by a stale shell
+    export — the surprising direction of that precedence is the one that costs
+    an afternoon.
+    """
+    for name in names:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return value
+    return ""

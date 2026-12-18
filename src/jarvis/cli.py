@@ -57,6 +57,12 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
 
+    web = sub.add_parser("web", help="run the local web app (chat + onboarding)")
+    web.add_argument("--host", default="127.0.0.1",
+                     help="bind address. Defaults to localhost; see web/app.py "
+                          "for why that is not a permission control.")
+    web.add_argument("--port", type=int, default=8765)
+
     args = parser.parse_args(argv)
 
     try:
@@ -144,6 +150,19 @@ def main(argv: list[str] | None = None) -> int:
         for action in pending:
             print(action.describe())
             print()
+        return 0
+
+    if args.cmd == "web":
+        from jarvis.settings import Settings
+        from jarvis.web import run as run_web
+
+        settings = Settings.load()
+        print(f"Jarvis on http://{args.host}:{args.port}")
+        print(f"  policy   {cfg.policy_path}")
+        print(f"  roots    {', '.join(str(r) for r in cfg.roots) or '(none declared)'}")
+        print(f"  provider {settings.provider}"
+              f"{'' if settings.onboarded else '  (setup wizard will run)'}")
+        run_web(args.host, args.port, cfg, settings)
         return 0
 
     if args.cmd == "serve":

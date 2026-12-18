@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Jarvis</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header id="bar">
+        <span id="brand">Jarvis</span>
+        <span id="provider-pill" class="pill">…</span>
+        <span id="autonomy-pill" class="pill">…</span>
+        <span class="spacer"></span>
+        <button id="settings-btn" class="ghost">Settings</button>
+        <button id="halt-btn" class="danger">Stop everything</button>
+      </header>
+
+      <!-- Onboarding. Shown until settings.onboarded is true. -->
+      <section id="wizard" class="hidden">
+        <h1>Welcome to Jarvis</h1>
+        <p class="sub">Three steps. You can change any of this later.</p>
+
+        <ol id="steps">
+          <li id="step-1" class="step active">
+            <h2>1 · Pick a model</h2>
+            <p class="sub">All of these are free. Local models never leave this machine.</p>
+            <div id="provider-list"></div>
+            <label class="field hidden" id="key-field">
+              <span>API key</span>
+              <input id="api-key" type="password" placeholder="paste your key" autocomplete="off" />
+            </label>
+            <label class="field" id="model-field">
+              <span>Model</span>
+              <input id="model-name" type="text" placeholder="leave blank for the default" />
+            </label>
+            <div class="row">
+              <button id="save-provider" class="primary">Use this model</button>
+              <span id="provider-status" class="sub"></span>
+            </div>
+          </li>
+
+          <li id="step-2" class="step">
+            <h2>2 · Teach it about you</h2>
+            <p class="sub">
+              Point Jarvis at notes, documents or a folder. Text, Markdown, PDF
+              and source files are indexed; everything else is skipped.
+            </p>
+            <label class="field">
+              <span>File or folder</span>
+              <input id="knowledge-path" type="text" placeholder="~/Documents/notes" />
+            </label>
+            <div class="row">
+              <button id="add-knowledge" class="primary">Index it</button>
+              <button id="skip-knowledge" class="ghost">Skip for now</button>
+              <span id="knowledge-status" class="sub"></span>
+            </div>
+            <div id="knowledge-list" class="list"></div>
+          </li>
+
+          <li id="step-3" class="step">
+            <h2>3 · Decide how much to allow</h2>
+            <p class="sub">Jarvis can only touch paths inside its declared roots:</p>
+            <div id="roots-list" class="list"></div>
+            <div class="choice">
+              <label>
+                <input type="radio" name="mode" value="ask" checked />
+                <strong>Ask before executing</strong>
+                <span class="sub">Every change waits for you. Recommended.</span>
+              </label>
+              <label>
+                <input type="radio" name="mode" value="auto" />
+                <strong>Autonomous mode</strong>
+                <span class="sub">
+                  Stops asking about file changes for an hour, inside one folder.
+                  Never applies to a turn that read a web page or one of your
+                  documents — those still ask.
+                </span>
+              </label>
+            </div>
+            <div class="row">
+              <button id="finish" class="primary">Start using Jarvis</button>
+            </div>
+          </li>
+        </ol>
+      </section>
+
+      <!-- Chat -->
+      <section id="chat" class="hidden">
+        <div id="messages"></div>
+        <div id="approval" class="hidden"></div>
+        <form id="composer">
+          <textarea id="input" rows="1" placeholder="Ask Jarvis…" autocomplete="off"></textarea>
+          <button id="send" class="primary" type="submit">Send</button>
+        </form>
+      </section>
+
+      <!-- Settings -->
+      <section id="settings" class="hidden">
+        <h2>Settings</h2>
+        <div id="settings-body"></div>
+        <div class="row">
+          <button id="close-settings" class="ghost">Back to chat</button>
+        </div>
+      </section>
+    </div>
+    <script src="/static/app.js"></script>
+  </body>
+</html>

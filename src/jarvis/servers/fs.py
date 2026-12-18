@@ -25,6 +25,7 @@ from jarvis.servers import safeio
 from jarvis.servers.base import ToolServer
 
 MAX_READ_BYTES = 200_000
+MAX_LIST_ENTRIES = 500
 
 
 def build(broker: Broker) -> ToolServer:
@@ -67,5 +68,37 @@ def build(broker: Broker) -> ToolServer:
         # a second time for no benefit — it is ingested either way, but there
         # is no reason to double the surface.
         return f"wrote {written} bytes to {facts.resolved}"
+
+    @server.tool(
+        "fs.list",
+        channel=Channel.FILE,
+        path_args=("path",),
+        writes=False,
+        description="List a directory inside a declared root.",
+        schema={
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        },
+    )
+    def listdir(grant: Grant) -> str:
+        grant.consume()
+        return safeio.list_dir(grant.facts("path"), limit=MAX_LIST_ENTRIES)
+
+    @server.tool(
+        "fs.stat",
+        channel=Channel.FILE,
+        path_args=("path",),
+        writes=False,
+        description="Size, type and modification time of a path in a root.",
+        schema={
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        },
+    )
+    def stat(grant: Grant) -> str:
+        grant.consume()
+        return safeio.stat_path(grant.facts("path"))
 
     return server

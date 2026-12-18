@@ -1,0 +1,397 @@
+// Jarvis web client. Renders what the backend says and nothing else.
+//
+// ## The one rule, same as the overlay's
+//
+// **Nothing from the server is inserted as markup.** Every value goes in
+// through `textContent`. Model output and tool arguments are
+// attacker-influenced by construction — that is the whole premise of the
+// permission layer behind this page — so the only thing keeping a reply from
+// forging an approval dialog is that it cannot escape its text node.
+//
+// The page holds no policy. It does not decide what is allowed, does not cache
+// an approval, and does not know what a tier means beyond printing it. When it
+// wants to know whether something is permitted it asks and shows the answer.
+
+const api = {
+  async get(path) {
+    const response = await fetch(path);
+    if (!response.ok) throw new Error(`${path} -> ${response.status}`);
+    return response.json();
+  },
+  async post(path, body) {
+    const response = await fetch(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    if (!response.ok) {
+      let detail = `${response.status}`;
+      try {
+        detail = (await response.json()).detail || detail;
+      } catch (_) { /* a non-JSON error body is still an error */ }
+      throw new Error(detail);
+    }
+    return response.json();
+  },
+};
+
+const el = (tag, className, text) => {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+};
+const $ = (id) => document.getElementById(id);
+const clear = (node) => { while (node.firstChild) node.removeChild(node.firstChild); };
+
+let state = { status: null, chosenProvider: null, providers: [] };
+
+// -- status bar -----------------------------------------------------------
+
+function paintBar() {
+  const provider = state.status?.provider;
+  const pill = $("provider-pill");
+  pill.textContent = provider ? `${provider.name}${provider.ready ? "" : " · not ready"}` : "…";
+  pill.className = "pill " + (provider?.ready ? "ok" : "bad");
+
+  const autonomy = state.status?.autonomy;
+  const autoPill = $("autonomy-pill");
+  autoPill.textContent = autonomy?.enabled
+    ? `autonomous · ${autonomy.live_grants} grant(s)`
+    : "asks before executing";
+  autoPill.className = "pill " + (autonomy?.enabled ? "bad" : "ok");
+
+  const halted = (state.status?.killswitch || "").toLowerCase().includes("engaged");
+  $("halt-btn").textContent = halted ? "Release stop" : "Stop everything";
+}
+
+async function refresh() {
+  state.status = await api.get("/api/status");
+  paintBar();
+  return state.status;
+}
+
+// -- wizard ---------------------------------------------------------------
+
+function showStep(n) {
+  [1, 2, 3].forEach((i) => $(`step-${i}`).classList.toggle("active", i === n));
+}
+
+function paintProviders(providers) {
+  const list = $("provider-list");
+  clear(list);
+  providers.forEach((provider) => {
+    const row = el("div", "provider");
+    row.appendChild(el("span", "dot " + (provider.ready ? "ok" : "bad")));
+    const body = el("div");
+    body.appendChild(el("div", "name", provider.name));
+    body.appendChild(el("div", "why", provider.ready
+      ? (provider.detail || "ready")
+      : (provider.setup_hint || provider.detail || "")));
+    row.appendChild(body);
+    row.addEventListener("click", () => {
+      state.chosenProvider = provider;
+      document.querySelectorAll(".provider").forEach((n) => n.classList.remove("selected"));
+      row.classList.add("selected");
+      $("key-field").classList.toggle("hidden", !provider.needs_key);
+      $("provider-status").textContent = provider.ready ? "" : (provider.detail || "");
+      if (provider.models && provider.models.length) {
+        $("model-name").placeholder = provider.models.join(", ").slice(0, 80);
+      }
+    });
+    list.appendChild(row);
+  });
+}
+
+async function bootWizard() {
+  state.providers = await api.get("/api/providers");
+  paintProviders(state.providers);
+  const roots = $("roots-list");
+  clear(roots);
+  (state.status.roots || []).forEach((root) => roots.appendChild(el("div", "item", root)));
+  if (!state.status.roots?.length) {
+    roots.appendChild(el("div", "item", "No roots declared — edit policy.toml before Jarvis can touch anything."));
+  }
+  showStep(1);
+}
+
+$("save-provider").addEventListener("click", async () => {
+  if (!state.chosenProvider) {
+    $("provider-status").textContent = "Pick one first.";
+    return;
+  }
+  $("save-provider").disabled = true;
+  try {
+    await api.post("/api/settings", {
+      provider: state.chosenProvider.name,
+      model: $("model-name").value.trim(),
+      api_key: $("api-key").value.trim() || undefined,
+    });
+    await refresh();
+    $("provider-status").textContent = state.status.provider.ready
+      ? "Connected."
+      : state.status.provider.detail || "Saved, but not reachable yet.";
+    showStep(2);
+    await paintKnowledge();
+  } catch (error) {
+    $("provider-status").textContent = String(error.message || error);
+  } finally {
+    $("save-provider").disabled = false;
+  }
+});
+
+async function paintKnowledge() {
+  const { stats, sources } = await api.get("/api/knowledge");
+  const list = $("knowledge-list");
+  clear(list);
+  list.appendChild(el("div", "item",
+    `${stats.chunks} chunk(s) from ${stats.sources} file(s) · ${stats.mode}`));
+  sources.slice(0, 40).forEach((source) =>
+    list.appendChild(el("div", "item", `${source.name} — ${source.chunks} chunk(s)`)));
+}
+
+$("add-knowledge").addEventListener("click", async () => {
+  const path = $("knowledge-path").value.trim();
+  if (!path) return;
+  $("add-knowledge").disabled = true;
+  $("knowledge-status").textContent = "Indexing…";
+  try {
+    const result = await api.post("/api/knowledge/add", { path });
+    $("knowledge-status").textContent =
+      `Indexed ${result.chunks} chunk(s); skipped ${result.files_skipped} file(s).`;
+    await paintKnowledge();
+  } catch (error) {
+    $("knowledge-status").textContent = String(error.message || error);
+  } finally {
+    $("add-knowledge").disabled = false;
+  }
+});
+
+$("skip-knowledge").addEventListener("click", () => showStep(3));
+
+$("finish").addEventListener("click", async () => {
+  const autonomous = document.querySelector('input[name="mode"]:checked').value === "auto";
+  await api.post("/api/settings", { onboarded: true });
+  if (autonomous) {
+    await api.post("/api/autonomy", { enabled: true, ttl_minutes: 60 });
+  }
+  await refresh();
+  $("wizard").classList.add("hidden");
+  $("chat").classList.remove("hidden");
+  addMessage("system", autonomous
+    ? "Autonomous mode is on for an hour. Anything that reads a web page or your documents will still ask."
+    : "Ready. Jarvis will ask before it changes anything.");
+});
+
+// -- chat -----------------------------------------------------------------
+
+function addMessage(role, text) {
+  const node = el("div", `msg ${role}`, text);
+  $("messages").appendChild(node);
+  node.scrollIntoView({ block: "end" });
+  return node;
+}
+
+function addToolBlock(parent, tool) {
+  const block = el("div", "tool" + (tool.ok ? "" : " failed"),
+    `${tool.name} → ${tool.ok ? "ok" : "refused"}\n${tool.text}`);
+  parent.appendChild(block);
+}
+
+function showApproval(pending) {
+  const panel = $("approval");
+  clear(panel);
+  panel.classList.remove("hidden");
+  panel.appendChild(el("div", "name", "Approve this action?"));
+  // A <pre> with textContent: the prompt is broker-built, but it quotes tool
+  // arguments, and those came from the model.
+  panel.appendChild(el("pre", null, pending.prompt));
+  const row = el("div", "row");
+  const yes = el("button", "primary", "Approve");
+  const no = el("button", "ghost", "Cancel");
+  yes.addEventListener("click", async () => {
+    yes.disabled = no.disabled = true;
+    try {
+      const result = await api.post("/api/approval", { approve: true });
+      panel.classList.add("hidden");
+      const node = addMessage("assistant", "Approved.");
+      if (result.tool) addToolBlock(node, result.tool);
+      await refresh();
+    } catch (error) {
+      panel.appendChild(el("div", "sub", String(error.message || error)));
+      yes.disabled = no.disabled = false;
+    }
+  });
+  no.addEventListener("click", async () => {
+    await api.post("/api/approval", { approve: false });
+    panel.classList.add("hidden");
+    addMessage("system", "Declined. Nothing was changed.");
+  });
+  row.appendChild(yes);
+  row.appendChild(no);
+  panel.appendChild(row);
+}
+
+async function send(text) {
+  addMessage("user", text);
+  const reply = addMessage("assistant", "");
+  const meta = el("div", "meta", "thinking…");
+  reply.appendChild(meta);
+
+  const response = await fetch("/api/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message: text }),
+  });
+  if (!response.ok || !response.body) {
+    meta.textContent = `error: HTTP ${response.status}`;
+    return;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let streamed = "";
+
+  // Minimal SSE parse: frames are separated by a blank line, and each frame
+  // here has exactly one `event:` and one `data:`.
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const frames = buffer.split("\n\n");
+    buffer = frames.pop() || "";
+    for (const frame of frames) {
+      const kind = (frame.match(/^event:\s*(.+)$/m) || [])[1];
+      const raw = (frame.match(/^data:\s*(.+)$/m) || [])[1];
+      if (!kind || !raw) continue;
+      let payload;
+      try { payload = JSON.parse(raw); } catch (_) { continue; }
+
+      if (kind === "chunk") {
+        streamed += payload.text || "";
+        reply.textContent = streamed;
+        reply.appendChild(meta);
+      } else if (kind === "done") {
+        finishTurn(reply, meta, payload, streamed);
+      }
+    }
+  }
+}
+
+function finishTurn(reply, meta, payload, streamed) {
+  if (payload.error) {
+    meta.textContent = `error: ${payload.error}`;
+    return;
+  }
+  reply.textContent = payload.reply || streamed || "(no reply)";
+  reply.appendChild(meta);
+
+  (payload.tools || []).forEach((tool) => addToolBlock(reply, tool));
+
+  const bits = [];
+  if (payload.citations?.length) bits.push(`sources: ${payload.citations.join(", ")}`);
+  if (payload.tainted) bits.push("this turn read untrusted content, so changes still need approval");
+  if (payload.rounds > 1) bits.push(`${payload.rounds} rounds`);
+  bits.push(`${payload.elapsed_ms}ms`);
+  meta.textContent = bits.join(" · ");
+
+  if (payload.halted) addMessage("system", "Stopped — the kill switch is engaged.");
+  if (payload.pending_approval) showApproval(payload.pending_approval);
+}
+
+$("composer").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const input = $("input");
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  input.style.height = "auto";
+  $("send").disabled = true;
+  try {
+    await send(text);
+  } catch (error) {
+    addMessage("system", `error: ${error.message || error}`);
+  } finally {
+    $("send").disabled = false;
+    input.focus();
+  }
+});
+
+$("input").addEventListener("input", (event) => {
+  event.target.style.height = "auto";
+  event.target.style.height = `${Math.min(event.target.scrollHeight, 140)}px`;
+});
+$("input").addEventListener("keydown", (event) => {
+  // Enter sends, shift+Enter newlines. On a touch keyboard Enter is a
+  // newline, so the Send button is the only reliable path there.
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    $("composer").requestSubmit();
+  }
+});
+
+// -- settings and halt ------------------------------------------------------
+
+$("settings-btn").addEventListener("click", async () => {
+  const status = await refresh();
+  const body = $("settings-body");
+  clear(body);
+
+  const summary = el("div", "list");
+  summary.appendChild(el("div", "item", `provider: ${status.provider.name} — ${status.provider.detail || "ready"}`));
+  summary.appendChild(el("div", "item", `knowledge: ${status.knowledge.chunks} chunk(s), ${status.knowledge.mode}`));
+  summary.appendChild(el("div", "item", `tools: ${status.tools.join(", ") || "none"}`));
+  summary.appendChild(el("div", "item", `roots: ${status.roots.join(", ") || "none"}`));
+  summary.appendChild(el("div", "item", `kill switch: ${status.killswitch}`));
+  body.appendChild(summary);
+
+  const row = el("div", "row");
+  const toggle = el("button", status.autonomy.enabled ? "danger" : "primary",
+    status.autonomy.enabled ? "Turn autonomous mode off" : "Turn autonomous mode on");
+  toggle.addEventListener("click", async () => {
+    await api.post("/api/autonomy", { enabled: !status.autonomy.enabled, ttl_minutes: 60 });
+    $("settings-btn").click();
+  });
+  const rerun = el("button", "ghost", "Run the setup wizard again");
+  rerun.addEventListener("click", async () => {
+    await api.post("/api/settings", { onboarded: false });
+    location.reload();
+  });
+  row.appendChild(toggle);
+  row.appendChild(rerun);
+  body.appendChild(row);
+
+  $("chat").classList.add("hidden");
+  $("wizard").classList.add("hidden");
+  $("settings").classList.remove("hidden");
+});
+
+$("close-settings").addEventListener("click", () => {
+  $("settings").classList.add("hidden");
+  $("chat").classList.remove("hidden");
+});
+
+$("halt-btn").addEventListener("click", async () => {
+  const halted = (state.status?.killswitch || "").toLowerCase().includes("engaged");
+  await api.post(halted ? "/api/killswitch/release" : "/api/killswitch");
+  await refresh();
+  addMessage("system", halted ? "Kill switch released." : "Kill switch engaged — all tool access is revoked.");
+});
+
+// -- boot -------------------------------------------------------------------
+
+(async function boot() {
+  try {
+    const status = await refresh();
+    if (status.settings.onboarded) {
+      $("chat").classList.remove("hidden");
+      addMessage("system", `Ready — ${status.provider.name}${status.provider.ready ? "" : " (not reachable)"}.`);
+    } else {
+      $("wizard").classList.remove("hidden");
+      await bootWizard();
+    }
+  } catch (error) {
+    document.body.appendChild(el("pre", null, `Jarvis failed to start: ${error.message || error}`));
+  }
+})();
