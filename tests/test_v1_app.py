@@ -13,6 +13,7 @@ suite needs no API key, no model download and no network.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -838,23 +839,28 @@ def test_every_third_party_import_is_declared_as_a_dependency():
 # -- the shared design system -----------------------------------------------
 
 
-def test_the_website_ships_the_same_tokens_and_arccore_as_the_app():
-    """The website is a separate static deployment, so it cannot import from
-    the app's static directory at runtime — the files are copied. A copy is
-    exactly the thing the token file's own comment warns about ("a palette
-    that exists in four places is four palettes within a month"), so the copy
-    is checked rather than trusted.
+TOKENS = "src/jarvis/web/static/hud/tokens.css"
+
+
+def test_every_copy_of_the_tokens_is_byte_identical_to_the_canonical_one():
+    """The website and the Tauri overlay are separate deployments and cannot
+    import from the app's static directory at runtime — the files are copied.
+    A copy is exactly the thing the token file's own comment warns about ("a
+    palette that exists in four places is four palettes within a month"), so
+    every copy is checked rather than trusted.
     """
     repo = Path(__file__).resolve().parents[1]
-    for name, source in (
-        ("tokens.css", repo / "src/jarvis/web/static/hud/tokens.css"),
-        ("arccore.js", repo / "src/jarvis/web/static/hud/arccore.js"),
+    for mirrored, source in (
+        (repo / "website/tokens.css", repo / TOKENS),
+        (repo / "website/arccore.js",
+         repo / "src/jarvis/web/static/hud/arccore.js"),
+        (repo / "overlay/src/tokens.css", repo / TOKENS),
     ):
-        mirrored = repo / "website" / name
-        assert mirrored.exists(), f"website/{name} is missing"
+        assert mirrored.exists(), f"{mirrored} is missing"
         assert mirrored.read_bytes() == source.read_bytes(), (
-            f"website/{name} has drifted from {source.relative_to(repo)}; "
-            f"re-copy it rather than editing one side")
+            f"{mirrored.relative_to(repo)} has drifted from "
+            f"{source.relative_to(repo)}; re-copy it rather than editing "
+            f"one side")
 
 
 def test_every_surface_uses_the_hud_palette():
@@ -866,9 +872,20 @@ def test_every_surface_uses_the_hud_palette():
         assert value in tokens, f"{value} is not in the token file"
 
     stale = ("#15161a", "#1d1f25", "#d8a657")
+    # The overlay was missing from this list, which is the whole reason it
+    # kept the pre-HUD palette through a redesign that claimed to cover every
+    # surface. A test that lists the surfaces it checks will always be one
+    # surface behind; this one at least fails loudly when a new one is added
+    # and forgotten, because the list is right here next to the assertion.
     for path in (repo / "src/jarvis/web/static/style.css",
-                 repo / "website/site.css"):
-        text = path.read_text()
+                 repo / "website/site.css",
+                 repo / "overlay/src/style.css"):
+        # Comments stripped first. The check is about *declarations*, and a
+        # stylesheet that explains which colour it replaced and why is doing
+        # the right thing — the first version of this failed on exactly that
+        # sentence in overlay/src/style.css, which would have taught the next
+        # person to delete the explanation rather than the colour.
+        text = re.sub(r"/\*.*?\*/", "", path.read_text(), flags=re.S)
         for colour in stale:
             assert colour not in text, (
                 f"{path.name} still contains {colour} from the pre-HUD palette")

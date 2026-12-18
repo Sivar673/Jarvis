@@ -1671,10 +1671,184 @@ positions rather than clock readings.
 processes — engaging it stops the overlay for the same reason it stops
 everything else.
 
+## Perception, and the two ways of seeing
+
+Jarvis can look at the machine two ways, and which one applies is not a
+preference — it is decided by what drew the window.
+
+    gui.*       native applications, through the accessibility tree
+    browser.*   anything on the web, through a real DOM
+
+That split exists because Chromium and Electron publish their window frame and
+almost nothing inside it. Measured on this machine, not assumed: one Finder
+window gives 122 accessibility elements; Chrome gives its toolbar and address
+field; the Claude desktop app gives seven nested `AXGroup`s covering the whole
+window with no content in them. Asking Chromium to build the full tree —
+setting `AXManualAccessibility` — is refused outright with -25205, so there is
+nothing to switch on.
+
+Both tool descriptions state the division, because the failure mode otherwise
+is quiet: a model calls `gui.inspect_tree` on a web page, gets an almost empty
+tree, and reports that the screen is blank.
+
+### The screen taints the turn
+
+`screen.capture`, `gui.inspect_tree` and `gui.focused` ingest on
+`Channel.SCREEN`, so **a turn that has looked at the display cannot spend a
+standing grant on a confirm-tier action — in any autonomy mode, AUTONOMOUS
+included.** Reading the screen costs the turn its standing authority.
+
+That is the intended price, and the reasoning is in D6: every other channel
+names something Jarvis went and fetched, and the screen names nothing. It
+holds whatever is in front of the user, put there by a page, a message, or an
+app Jarvis has never heard of. Content that cannot be attributed must not be
+able to authorise an action.
+
+Nothing in `perceive.py` implements this. `requires_fresh_approval` reaches it
+from the channel alone, and the test asserts the property rather than the
+wiring — so a rewrite of the autonomy layer tomorrow does not quietly take it
+away.
+
+### Points, not pixels
+
+A capture of this display is 3024x1964 while every coordinate the
+accessibility API and the input API speak is in the 1512x982 point space. A
+vision model reading the image and reporting "the button is at 1400, 800" is
+describing a point that, taken literally, is halfway across the screen.
+
+Three things keep that from becoming a misclick. `screen.capture` reports both
+spaces and the scale on every call. `DisplayInfo` carries both rather than
+letting anything assume 2. And a click at a point no display contains refuses,
+naming the scale — so coordinates read off a screenshot fail arithmetically
+rather than by landing somewhere wrong.
+
+### A click says what it expects to hit
+
+    gui.click(x=412, y=300, expect="Submit")
+
+`expect` is a literal argument, so it is in the prompt the user approved and in
+the audit record. Immediately before the event is posted, the element actually
+under that point is hit-tested and its descriptor compared; if the button
+moved, the call refuses and reports both strings.
+
+This is the check-then-act gap `safeio.py` closes for paths, arriving by a
+different road. Coordinates satisfy "no argument may resolve after the prompt
+is built" trivially — but literal is not still-true, and between the approval
+and the event a window can move or a sheet can drop. It is closed the same
+way: re-check at the moment of use, refuse on mismatch.
+
+`blind=true` is the opt-out, for a canvas or a Chromium surface that publishes
+nothing. It is an argument rather than an omission so that a model cannot
+arrive at an unchecked click by leaving a field out.
+
+`browser.click` does the same against the DOM: a ref names a position that is
+re-read before the action, and a CSS selector matching zero or several
+elements refuses rather than picking — `fs.patch`'s rule, for the same reason.
+A selector that resolves to several is an argument that resolves after the
+user approved it.
+
+### Why every input verb is confirm-tier and never automatic
+
+**Synthetic input bypasses every path check in this system.** Structurally,
+not through a bug. `fs.delete` resolves its argument, tests it against the
+roots, refuses the credential patterns and names the file in the log.
+`gui.hotkey("cmd+delete")` trashes whatever Finder had selected, and Jarvis
+neither knows nor can know what that was. The same is true of a click on
+"Send" in a mail client and of typing into a form that posts somewhere.
+
+A keyboard and a mouse are the union of every capability on the machine. There
+is no policy expressible at the tool layer that narrows them, because the
+layer cannot see what it is clicking on. So the controls are blunt: every verb
+that clicks or types is confirm-tier *and* in `NEVER_AUTOMATIC`, beside
+`shell.run`. No mode grants them. `gui.scroll` is the single exception — it
+moves a viewport and cannot activate a control.
+
+This makes the mouse a wider hole than the shell, which at least leaves a
+command in the log that somebody could read afterwards.
+
+### What the log keeps, and what it does not
+
+`gui.type_text` and `browser.fill` mask their payload in the audit log: length
+and a digest, not content. Synthetic typing is the one argument that is by
+definition whatever is about to go into a field, and Jarvis cannot tell a
+search box from a password prompt; logging it verbatim would make
+`~/Jarvis/audit.jsonl` a transcript of every keystroke Jarvis ever sent.
+
+Masking is not deletion. "What did it type?" stays answerable against a
+candidate string — you can prove the log matches a value you already hold,
+without the log holding it for you. An absent key would read as "the tool was
+called without one", which is a different and misleading fact.
+
+The user still reads the full text in the approval prompt, which is where
+content is meant to be checked. The result line does not echo it either: the
+log is not the only copy, and a transcript quoting the payload puts it in the
+conversation history as well.
+
+Declared per-tool via `redact_args`, not guessed from the key name —
+`clipboard.write` and `fs.write` also carry `text` and `content`, and those are
+worth keeping.
+
+### The agent's browser carries none of your logins
+
+A fresh Playwright context per session: no profile, no cookies carried in. The
+reasoning is D9 — driving the Chrome already on the machine would mean every
+page arrives as the signed-in user, with nothing in the permission layer
+between a hostile page and the cookie jar.
+
+The cost is the feature: nothing behind a login is visible unless the user
+signs in deliberately through these tools. The Chromium it drives is a
+separate `playwright install chromium`, and its absence is a refusal naming
+that command rather than a stack trace.
+
 ## Residual gaps
 
 Listed here rather than in a commit message, because they are properties of
 the system as it stands, not notes about a change.
+
+**Synthetic input bypasses every path check, and now so does the mouse.**
+`gui.*` and the page-acting `browser.*` verbs reach past containment,
+self-protection and the deny patterns, because the tool layer cannot see what
+it is clicking on. They are confirm-tier and in `NEVER_AUTOMATIC`, which is
+the only control available — there is no narrower policy to write. **Do not
+grant standing on any of them.** The same sandbox answer that `shell.run`
+needs is the only real fix, and it is a bigger question than either.
+
+**A click that lands is not a click that was understood.** The `expect` check
+proves the element under the point matches what the caller named; it does not
+prove the caller named the right element. A model that reads the tree, picks
+"Delete" believing it says "Save", and passes `expect="Delete"` gets a
+verified click on Delete. Verification closes the gap between approval and
+action, not the gap between intent and understanding — the approval prompt is
+the only thing covering the second, which is why these stay confirm-tier.
+
+**Perception has no vision path.** `screen.capture` writes a PNG and returns a
+path; no provider configured here reads images, so the pixels reach nobody.
+The accessibility tree is what the model actually perceives. The capture still
+taints the turn, deliberately — the boundary is pinned to "the screen was
+read" rather than "a model looked", so adding a vision provider needs no
+revisiting here. But a screenshot is currently for the user and for the
+record, not for the agent.
+
+**`gui.*` is macOS-only.** The Windows adapter raises `Unsupported` for
+perception and input rather than guessing at `SendInput` and a UI Automation
+COM walk that could not be run on this machine. Windows Python does not import
+at all yet — `safeio` refuses without `dir_fd` support — so the code would be
+both untested and unreachable. Those two land together.
+
+**A real click landing in an application is unverified.** Hit-testing,
+`CGEventPost` delivery (the pointer moves and is restored), the refusal path
+against the live screen, and `screencapture`'s point/pixel behaviour were all
+exercised on this machine. What was not: a full click changing an app's state,
+because one full-screen window covered the display and TextEdit opened into a
+save panel rather than the file. The remaining gap is small — the click path
+is three CGEvents of a kind already proven to reach the system — but it is a
+gap.
+
+**Chromium publishes almost nothing to the accessibility tree**, so
+`gui.inspect_tree` is near-blind to Chrome, VS Code, Slack and Electron apps.
+`browser.*` covers web pages; a Chromium-based *desktop* app is covered by
+neither, and would need `blind=true` clicks against coordinates read from a
+screenshot — which is exactly the case with no verification available.
 
 **`shell.run` bypasses every path check.** It declares no `path_args`, so
 `sh -c 'echo ... > policy.toml'` never reaches self-protection, containment,

@@ -5,15 +5,23 @@
     <meta http-equiv="Content-Security-Policy"
           content="default-src 'self'; script-src 'self'; style-src 'self'" />
     <title>Jarvis</title>
+    <!-- Both stylesheets are same-origin files inside the bundle, which is
+         what `style-src 'self'` permits. The token file names Chakra Petch,
+         Inter and JetBrains Mono with system fallbacks and loads no webfont,
+         so the HUD palette costs the overlay no network access and no CSP
+         relaxation — it falls back to the system face where those are not
+         installed. -->
+    <link rel="stylesheet" href="tokens.css" />
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
     <div id="overlay">
-      <div id="status"></div>
+      <div class="hud-grid"></div>
+      <div id="status" class="hud-label"></div>
       <div id="transcript"></div>
       <div id="activity"></div>
       <div id="approval"></div>
-      <div id="cost"></div>
+      <div id="cost" class="hud-num"></div>
     </div>
     <script src="display.js"></script>
     <script src="app.js"></script>

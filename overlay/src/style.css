@@ -1,37 +1,132 @@
-/* Deliberately plain. The overlay sits over whatever you were working in, so
-   it should read as a system surface rather than compete with the app behind
-   it. Dark, translucent, no chrome. */
+/* STARK HUD — the overlay surface.
+ *
+ * Palette, type and geometry come from `tokens.css`, which is a byte copy of
+ * `src/jarvis/web/static/hud/tokens.css`; a test asserts they have not
+ * drifted. The overlay is a Tauri bundle and cannot fetch the app's static
+ * directory at runtime, so the copy is the only option and checking it is
+ * the price.
+ *
+ * The overlay sits over whatever you were working in, so it still reads as a
+ * system surface rather than competing with the app behind it — that was true
+ * of the plain version and it is true now. What changed is that "system
+ * surface" now means the same one as everywhere else.
+ *
+ * ## Colour means something here, and it did not before
+ *
+ * The token file is explicit: amber always means "a human is being asked",
+ * crimson always means "stopped or refused", and neither is ever used for
+ * emphasis. The previous stylesheet used amber (#d8a657) for `.tool.running`
+ * — a tool merely in flight — which spends the one colour that is supposed to
+ * mean "you are being asked something" on a state where nobody is being asked
+ * anything. By the time a real approval appeared, amber had already been on
+ * screen for every tool call of the turn.
+ *
+ * So: running is dim, a finished tool is arc cyan ("active telemetry,
+ * verified chain"), a failed one is crimson, and amber appears on exactly one
+ * element in this file — the approval card.
+ *
+ * ## What must not change, whatever it looks like
+ *
+ * Every geometry property below carries a security argument and most are
+ * measured by tests/test_overlay_geometry.py in a real layout engine. They
+ * are marked KEEP where the reason is not obvious from the property. A
+ * restyle that makes the panel prettier and lets a pathological argument push
+ * the Approve button off screen is a regression, not a redesign.
+ */
+
 :root { color-scheme: dark; }
 * { box-sizing: border-box; }
-body {
-  margin: 0; font: 13px/1.45 -apple-system, BlinkMacSystemFont, sans-serif;
-  background: transparent; color: #e8e8ea; user-select: none;
-}
-#overlay {
-  margin: 8px; padding: 14px 16px; border-radius: 12px;
-  background: rgba(28, 28, 32, 0.92);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.45);
-}
-#overlay.hidden { display: none; }
-#status { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em;
-          color: #8a8a94; margin-bottom: 6px; }
-#transcript { font-size: 15px; min-height: 1.4em; }
-#transcript.partial { color: #9a9aa4; }
-#cost { margin-top: 8px; font-size: 11px; color: #8a8a94; }
 
-.tool { margin-top: 8px; padding: 8px 10px; border-radius: 8px;
-        background: rgba(255, 255, 255, 0.04); }
-.tool.running { border-left: 2px solid #d8a657; }
-.tool.ok      { border-left: 2px solid #6fb56f; }
-.tool.failed  { border-left: 2px solid #cc6666; }
-.tool-name { font-weight: 600; }
-.tool-tier { margin-left: 8px; font-size: 11px; color: #8a8a94; }
-.tool-summary { margin-top: 4px; font-size: 12px; color: #b0b0ba;
+body {
+  margin: 0;
+  font: 13px/1.45 var(--font-ui);
+  background: transparent;
+  color: var(--text);
+  user-select: none;
+}
+
+#overlay {
+  position: relative;
+  margin: 8px;
+  padding: 14px 16px;
+  background: var(--glass);
+  border: var(--hairline) solid var(--line);
+  border-radius: var(--radius);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 10px 40px rgba(0, 0, 0, 0.55);
+}
+
+/* Reticle brackets on the top-right and bottom-left, matching the token
+   file's own geometry note. No chamfer on this panel: `clip-path` would cut
+   the hairline border and the drop shadow that separate the overlay from the
+   application behind it, and on a translucent surface that separation is the
+   only thing making the panel legible. The brackets carry the HUD read
+   without removing the edge. */
+#overlay::before,
+#overlay::after {
+  content: "";
+  position: absolute;
+  width: 9px; height: 9px;
+  pointer-events: none;
+  opacity: 0.9;
+}
+#overlay::before {
+  top: -1px; right: -1px;
+  border-top: var(--hairline) solid var(--arc);
+  border-right: var(--hairline) solid var(--arc);
+}
+#overlay::after {
+  bottom: -1px; left: -1px;
+  border-bottom: var(--hairline) solid var(--arc);
+  border-left: var(--hairline) solid var(--arc);
+}
+
+#overlay.hidden { display: none; }      /* KEEP — app.js toggles this */
+
+/* The technical grid sits behind the content and must never take a click:
+   the overlay is a non-activating panel and an element that swallowed a
+   pointer event would make it one. */
+#overlay > .hud-grid { z-index: 0; }
+#overlay > :not(.hud-grid) { position: relative; z-index: 1; }
+
+#status { margin-bottom: 6px; }
+#transcript { font-size: 15px; min-height: 1.4em; color: var(--text); }
+#transcript.partial { color: var(--text-dim); }
+#cost { margin-top: 8px; font-size: 10px; letter-spacing: 0.12em;
+        color: var(--text-micro); }
+
+/* -- tool rows ------------------------------------------------------- */
+
+.tool {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius);
+  background: rgba(56, 224, 255, 0.04);
+  border-left: 2px solid var(--line-dim);
+}
+.tool.running { border-left-color: var(--arc-deep); }
+.tool.ok      { border-left-color: var(--arc); }
+.tool.failed  { border-left-color: var(--crimson); }
+.tool-name { font-family: var(--font-mono); font-size: 12px;
+             color: var(--text); }
+.tool-tier { margin-left: 8px; font-family: var(--font-mono); font-size: 10px;
+             letter-spacing: 0.1em; text-transform: uppercase;
+             color: var(--text-micro); }
+.tool.failed .tool-tier { color: var(--crimson); }
+.tool-summary { margin-top: 4px; font-size: 12px; color: var(--text-dim);
                 white-space: pre-wrap; }
 
+/* -- arguments ------------------------------------------------------- */
+
 .arg { display: flex; gap: 8px; font-size: 12px; margin-top: 2px; }
-.arg-key { color: #8a8a94; min-width: 72px; }
+/* KEEP — `display: flex` is load-bearing and asserted by
+   test_a_flex_row_already_stops_a_value_reaching_its_label. See the note on
+   `.arg-value` below for what depends on it. */
+
+.arg-key { color: var(--text-micro); min-width: 72px;
+           font-family: var(--font-mono); font-size: 11px; }
+
 /* Arguments are attacker-influenced text, in three separate ways.
 
    Long           one value must not push the buttons off screen. Clamped.
@@ -51,9 +146,12 @@ body {
                   contains. It stays for the layout change that makes `.arg`
                   something other than a flex row, and a test asserts that it
                   still *is* one so that change cannot pass unnoticed. */
-.arg-value { color: #e8e8ea; word-break: break-all; white-space: pre-wrap;
-             max-height: 5.6em; overflow: hidden;
-             unicode-bidi: isolate; direction: ltr; }
+.arg-value { color: var(--text); word-break: break-all; white-space: pre-wrap;
+             max-height: 5.6em; overflow: hidden;          /* KEEP */
+             unicode-bidi: isolate; direction: ltr;        /* KEEP */
+             font-family: var(--font-mono); font-size: 11px; }
+
+/* -- the approval card ------------------------------------------------ */
 
 /* Column, so the scroll region can take the leftover space and the buttons
    keep theirs.
@@ -64,32 +162,69 @@ body {
    the isolation above — it becomes load-bearing the moment someone changes
    `overflow-y` to `visible`, which is exactly the kind of edit that looks
    harmless. The one on `.approval-card` is not redundant; the card is a flex
-   item of nothing, but it is also a flex *container* whose height is capped. */
-.approval-card { margin-top: 12px; padding: 12px; border-radius: 10px;
-                 background: rgba(216, 166, 87, 0.10);
-                 border: 1px solid rgba(216, 166, 87, 0.35);
-                 display: flex; flex-direction: column;
-                 max-height: 70vh; min-height: 0; }
-.approval-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
-.approval-title { font-weight: 600; margin-bottom: 6px; }
-.approval-tool { font-family: ui-monospace, SFMono-Regular, monospace;
-                 font-size: 12px; color: #d8a657; }
+   item of nothing, but it is also a flex *container* whose height is capped.
+
+   This is the one element in the file allowed to wear amber. */
+.approval-card {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: var(--radius);
+  background: rgba(255, 176, 32, 0.10);
+  border: var(--hairline) solid rgba(255, 176, 32, 0.45);
+  display: flex; flex-direction: column;                   /* KEEP */
+  max-height: 70vh; min-height: 0;                         /* KEEP */
+  position: relative;
+}
+.approval-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; }  /* KEEP */
+.approval-title { font-family: var(--font-hud); font-size: 13px;
+                  letter-spacing: 0.08em; text-transform: uppercase;
+                  color: var(--amber); margin-bottom: 6px; }
+.approval-tool { font-family: var(--font-mono); font-size: 12px;
+                 color: var(--amber); }
 .approval-args { margin-top: 8px; }
-.approval-reason { margin-top: 8px; font-size: 12px; color: #b0b0ba; }
-.approval-taint { margin-top: 8px; padding: 8px; border-radius: 6px;
-                  background: rgba(204, 102, 102, 0.12); font-size: 12px;
-                  flex: 0 0 auto; }
-.taint-head { color: #e0a0a0; }
-.taint-source { color: #b0b0ba; word-break: break-all;
-                unicode-bidi: isolate; direction: ltr; }
+.approval-reason { margin-top: 8px; font-size: 12px; color: var(--text-dim); }
+.approval-taint {
+  margin-top: 8px; padding: 8px;
+  border-radius: var(--radius);
+  background: rgba(255, 59, 78, 0.12);
+  border-left: 2px solid var(--crimson);
+  font-size: 12px;
+  flex: 0 0 auto;                                          /* KEEP */
+}
+.taint-head { color: var(--crimson); font-family: var(--font-hud);
+              letter-spacing: 0.04em; }
+.taint-source { color: var(--text-dim); word-break: break-all;
+                font-family: var(--font-mono); font-size: 11px;
+                unicode-bidi: isolate; direction: ltr; }   /* KEEP */
 .approval-buttons { margin-top: 10px; display: flex; gap: 8px;
-                    flex: 0 0 auto; }
-button { font: inherit; padding: 6px 14px; border-radius: 6px; cursor: pointer;
-         border: 1px solid rgba(255, 255, 255, 0.15); color: #e8e8ea;
-         background: rgba(255, 255, 255, 0.06); }
-button.approve { background: rgba(216, 166, 87, 0.22);
-                 border-color: rgba(216, 166, 87, 0.5); }
+                    flex: 0 0 auto; }                      /* KEEP */
+
+button {
+  font-family: var(--font-hud);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 7px 16px;
+  border-radius: var(--radius);
+  cursor: pointer;
+  color: var(--text);
+  background: transparent;
+  border: var(--hairline) solid var(--line);
+  transition: border-color var(--lock), background var(--lock),
+              color var(--lock);
+}
+button:hover:not(.disarmed) { border-color: var(--line-active); }
+button.approve {
+  background: rgba(255, 176, 32, 0.14);
+  border-color: rgba(255, 176, 32, 0.6);
+  color: var(--amber);
+}
 
 /* The Approve button spends its first ARM_DELAY_MS inert. Shown, so the delay
-   reads as deliberate rather than as the UI being slow. */
-button.approve.disarmed { opacity: 0.45; cursor: default; }
+   reads as deliberate rather than as the UI being slow.
+
+   `cursor: default` is the half that matters: the opacity says "not yet" and
+   the cursor stops the button feeling clickable while the click would be
+   discarded. app.js enforces the delay regardless — this is the signal, not
+   the control. */
+button.approve.disarmed { opacity: 0.45; cursor: default; }  /* KEEP */

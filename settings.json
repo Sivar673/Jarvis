@@ -11,7 +11,7 @@
   },
   "base_url": "",
   "max_tokens": 2048,
-  "model": "llama3.2:latest",
+  "model": "llama3.1:8b",
   "onboarded": true,
   "provider": "ollama",
   "rag": {

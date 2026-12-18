@@ -88,3 +88,113 @@ and make it the default until the user configures a real one in the wizard.
 and testable end to end today, which is the difference between a V1 that
 starts and a V1 that starts only after someone downloads a model. The smoke
 tests run against it, so they do not depend on a network or a key.
+
+## D6 — The screen is its own untrusted channel, not another tool result
+
+**Ambiguity.** `Channel` already had six members and `TOOL_RESULT` would have
+carried a screenshot or an accessibility tree without a line of new code.
+
+**Decision.** `Channel.SCREEN`, used by `screen.capture`, `gui.inspect_tree`
+and `gui.focused`.
+
+**Why.** Every other channel names something Jarvis went and fetched: a path,
+a URL, a command. The screen names nothing. It holds whatever happens to be in
+front of the user — a page they opened, a message that arrived mid-turn, a
+notification from an app Jarvis has never heard of. Jarvis does not choose the
+content and cannot attribute its origin, which makes it the least attributable
+untrusted input in the system.
+
+The consequence is in the approval prompt, which lists taint by channel.
+"A file you read may be why this is being proposed" and "something on your
+screen may be why this is being proposed" are different sentences, and the
+second is the one a user can act on when the cause is a web page in a window
+Jarvis never opened.
+
+The enforcement came free: `requires_fresh_approval` treats any taint the same
+way, so a turn that looked at the screen already could not spend a standing
+grant. Nothing in `perceive.py` implements that, and the test asserts the
+property rather than the wiring.
+
+## D7 — A click says what it expects to hit, and is checked against reality
+
+**Ambiguity.** The permission rule is that no argument may resolve after the
+prompt is built. Coordinates satisfy it trivially — `x=412` is as literal as
+an argument gets — so a coordinate-only click would have been compliant and
+nothing in the existing tests would have objected.
+
+**Decision.** `gui.click` and its siblings take `expect`, naming the element
+the caller believes is at that point. The element actually there is
+hit-tested and compared immediately before the event is posted; a mismatch
+refuses and quotes both strings. `blind=true` is the explicit opt-out.
+
+**Why.** Literal is not the same as still-true. Between the user reading
+"click at 412,300" and the event being posted, a window can move, a sheet can
+drop, a list can reorder, or a page can finish loading and reflow. The
+argument is unchanged and now points at something else — the same
+check-then-act gap `safeio.py` closes for paths, arriving by a different road.
+It is closed the same way: re-check at the moment of use, refuse on mismatch,
+rather than trying to make the gap smaller.
+
+Matching is a case-folded substring of the element's descriptor. Exact
+matching would fail on every real interface, where a button is "Save…" and a
+tab is "Inbox (3)"; what the lenient form still catches is the case it exists
+for, which is the point holding something else entirely.
+
+The opt-out is an argument rather than an omission on purpose. A model that
+leaves a field out has not decided anything; one that passes `blind=true` has,
+and the decision is in the prompt the user approved and in the audit log.
+
+`browser.click` gets the same treatment against the DOM, where a ref names a
+position that is re-read before the action, and a CSS selector matching zero
+or several elements refuses rather than picking — `fs.patch`'s rule, for the
+same reason.
+
+## D8 — Synthetic input is never automatic, in any mode
+
+**Ambiguity.** `NEVER_AUTOMATIC` held one entry, `shell.run`, justified by its
+lack of `path_args`. Every `gui.*` verb declares no paths either, but so do
+`clipboard.write` and `system.notify`, which are grantable. The list needed a
+principle rather than a precedent.
+
+**Decision.** Every verb that clicks, drags or types joins `shell.run`:
+`gui.click`, `gui.double_click`, `gui.right_click`, `gui.drag`,
+`gui.type_text`, `gui.hotkey`, and on the web `browser.open`, `browser.click`,
+`browser.fill`, `browser.press`. `gui.scroll` does not.
+
+**Why.** Synthetic input bypasses every path check Jarvis has — structurally,
+not through a bug. `fs.delete` resolves its argument, tests it against the
+roots, refuses the credential patterns and names the file in the log.
+`gui.hotkey("cmd+delete")` trashes whatever Finder had selected, and Jarvis
+neither knows nor can know what that was. A keyboard and a mouse are the union
+of every capability on the machine, and no policy expressible at the tool
+layer narrows them, because the layer cannot see what it is clicking.
+
+That makes the mouse a strictly wider hole than the shell, which at least
+leaves a command in the log that somebody could read afterwards.
+
+`gui.scroll` is excluded because it moves a viewport and cannot activate a
+control, and an agent that must ask permission to read further down a page is
+an agent nobody leaves switched on.
+
+## D9 — The agent's browser is not the user's browser
+
+**Ambiguity.** `browser.*` could drive the Chrome already on the machine
+through AppleScript or CDP — less code, no 150MB download, and the user's
+existing logins would simply work.
+
+**Decision.** Playwright, with a fresh context per session: no profile, no
+cookies carried in.
+
+**Why.** Driving the user's Chrome means every page the agent opens arrives as
+the signed-in user — their sessions, their saved cards — and nothing in the
+permission layer sits between a hostile page and the browser's own cookie jar.
+A prompt injection on any page would then be acting with the user's own
+authority on every site they are logged into.
+
+An empty browser means a page is talking to an anonymous client, so the worst
+a hostile page can do is lie to the model, which is what the taint boundary
+already assumes about `Channel.BROWSER_DOM`.
+
+The cost is real and is the feature: nothing behind a login is visible unless
+the user signs in deliberately through these tools, approving each step. That
+is a capability granted on purpose rather than one that leaks in by default.
