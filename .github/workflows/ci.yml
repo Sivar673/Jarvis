@@ -56,7 +56,20 @@ jobs:
         # Separate from the suite: if the package cannot even import on
         # Windows, the test failures below are all one cause and the list is
         # noise. This says which it is.
-        run: python -c "import jarvis, jarvis.broker, jarvis.agent, jarvis.web.app; print('imports ok')"
+        shell: bash
+        run: |
+          set +e
+          python -c "import jarvis, jarvis.broker, jarvis.agent, jarvis.web.app, jarvis.servers.osctl, jarvis.osadapter; print('imports ok')" > imports.txt 2>&1
+          code=$?
+          cat imports.txt
+          if [ $code -ne 0 ]; then
+            # Annotated too, or this step fails with a bare "exit code 1" and
+            # the actual ImportError stays in logs that need admin to read.
+            grep -E "Error|error:" imports.txt | head -10 | while IFS= read -r line; do
+              echo "::error title=windows-import::${line}"
+            done
+          fi
+          exit $code
       - name: Test
         id: suite
         shell: bash
@@ -70,7 +83,9 @@ jobs:
             # annotations do not — so the failures are re-emitted as
             # annotations where anyone (including whoever is debugging this
             # from another machine) can actually read them.
-            grep -E "^(FAILED|ERROR)" result.txt | head -40 | while IFS= read -r line; do
+            # Collection errors never produce a FAILED line, so the summary
+            # line and any ImportError are matched too.
+            grep -E "^(FAILED|ERROR)|ImportError|ModuleNotFoundError|^E  " result.txt | head -40 | while IFS= read -r line; do
               echo "::error title=windows::${line}"
             done
           fi
