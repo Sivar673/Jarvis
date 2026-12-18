@@ -1,0 +1,176 @@
+/* STARK HUD — shared design tokens.
+ *
+ * One file, four surfaces: the desktop web app, the Tauri overlay, the
+ * mobile PWA and the marketing site. Imported rather than copied, because a
+ * palette that exists in four places is four palettes within a month.
+ *
+ * The brief's reference points are Iron Man's Mark VII HUD by way of
+ * Palantir and Bloomberg — aerospace telemetry built for an eight-hour day,
+ * not sci-fi cosplay. In practice that means: high contrast, sharp
+ * geometry, monospace for anything numeric, and colour that carries meaning
+ * rather than decoration. Amber always means "a human is being asked".
+ * Crimson always means "stopped or refused". Neither is ever used for
+ * emphasis.
+ */
+
+:root {
+  /* -- canvas ------------------------------------------------------- */
+  --void: #03070D;          /* primary background */
+  --surface: #060D17;       /* elevated panel */
+  --panel: #0A1626;         /* active telemetry panel */
+  --glass: rgba(6, 15, 28, 0.78);
+
+  /* -- hairlines ---------------------------------------------------- */
+  --line: rgba(56, 224, 255, 0.18);
+  --line-active: rgba(56, 224, 255, 0.55);
+  --line-dim: rgba(127, 163, 190, 0.14);
+
+  /* -- signal ------------------------------------------------------- */
+  --arc: #38E0FF;           /* active telemetry, verified chain */
+  --arc-deep: #0EA5E9;      /* secondary lines */
+  --amber: #FFB020;         /* approval pending, elevated permission */
+  --crimson: #FF3B4E;       /* kill switch, denied, boundary violation */
+  --verified: #38E0FF;
+
+  /* -- text --------------------------------------------------------- */
+  --text: #E6F4FF;
+  --text-dim: #7FA3BE;
+  --text-micro: #46657D;
+
+  /* -- type --------------------------------------------------------- */
+  --font-hud: "Chakra Petch", "Rajdhani", ui-sans-serif, system-ui, sans-serif;
+  --font-ui: Inter, "IBM Plex Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* -- geometry ------------------------------------------------------ */
+  --radius: 2px;            /* engineered, not bubbly */
+  --chamfer: 10px;          /* corner cut on panels and primary CTAs */
+  --hairline: 1px;
+
+  /* -- motion -------------------------------------------------------- */
+  --lock: 180ms cubic-bezier(0.16, 1, 0.3, 1);
+  --lock-slow: 260ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --lock: 1ms linear; --lock-slow: 1ms linear; }
+  *, *::before, *::after {
+    animation-duration: 1ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 1ms !important;
+  }
+}
+
+/* -- primitives ------------------------------------------------------ */
+
+.hud-panel {
+  background: var(--glass);
+  border: var(--hairline) solid var(--line);
+  border-radius: var(--radius);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  position: relative;
+}
+.hud-panel[data-state="active"] { border-color: var(--line-active); }
+.hud-panel[data-state="pending"] { border-color: rgba(255, 176, 32, 0.55); }
+.hud-panel[data-state="halted"]  { border-color: rgba(255, 59, 78, 0.6); }
+
+/* Chamfered corner — a cut, not a curve. The clip-path is on a wrapper so
+   the hairline border survives it; clipping a bordered box eats the border. */
+.hud-chamfer {
+  clip-path: polygon(
+    var(--chamfer) 0, 100% 0, 100% calc(100% - var(--chamfer)),
+    calc(100% - var(--chamfer)) 100%, 0 100%, 0 var(--chamfer));
+}
+
+/* Corner reticle brackets: 8px L-shaped hairlines.
+ *
+ * On the top-RIGHT and bottom-LEFT, which is not arbitrary: `.hud-chamfer`
+ * cuts the top-left and bottom-right, and the first version put the brackets
+ * on exactly those two corners, where the clip-path removed them entirely.
+ * Invisible in a screenshot and invisible in the stylesheet — the CSS was
+ * correct and the geometry was not. The two classes are designed to be worn
+ * together, so they occupy opposite corners.
+ */
+.hud-reticle::before,
+.hud-reticle::after {
+  content: "";
+  position: absolute;
+  width: 9px; height: 9px;
+  pointer-events: none;
+  opacity: 0.9;
+}
+.hud-reticle::before {
+  top: -1px; right: -1px;
+  border-top: var(--hairline) solid var(--arc);
+  border-right: var(--hairline) solid var(--arc);
+}
+.hud-reticle::after {
+  bottom: -1px; left: -1px;
+  border-bottom: var(--hairline) solid var(--arc);
+  border-left: var(--hairline) solid var(--arc);
+}
+
+/* Panel header: uppercase monospace telemetry, e.g. SYS.BROKER // ARMED */
+.hud-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-micro);
+  font-variant-numeric: tabular-nums;
+}
+.hud-label .sep { color: var(--line-active); margin: 0 4px; }
+.hud-label[data-state="armed"] { color: var(--arc); }
+.hud-label[data-state="pending"] { color: var(--amber); }
+.hud-label[data-state="halted"] { color: var(--crimson); }
+
+/* Every number on screen is tabular, so a changing latency does not make the
+   row it sits in reflow. */
+.hud-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The 1px technical grid, at 4% — present but never competing. */
+.hud-grid {
+  background-image:
+    linear-gradient(to right, var(--line-dim) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--line-dim) 1px, transparent 1px);
+  background-size: 48px 48px;
+  opacity: 0.04;
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.hud-button {
+  font-family: var(--font-hud);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding: 8px 16px;
+  color: var(--text);
+  background: transparent;
+  border: var(--hairline) solid var(--line);
+  border-radius: var(--radius);
+  cursor: pointer;
+  transition: border-color var(--lock), background var(--lock), color var(--lock);
+}
+.hud-button:hover:not(:disabled) { border-color: var(--line-active); }
+.hud-button[data-kind="primary"] {
+  border-color: var(--line-active);
+  background: rgba(56, 224, 255, 0.1);
+  color: var(--arc);
+}
+.hud-button[data-kind="approve"] {
+  border-color: rgba(255, 176, 32, 0.6);
+  background: rgba(255, 176, 32, 0.12);
+  color: var(--amber);
+}
+.hud-button[data-kind="danger"] {
+  border-color: rgba(255, 59, 78, 0.55);
+  background: rgba(255, 59, 78, 0.1);
+  color: var(--crimson);
+}
+.hud-button:disabled { opacity: 0.4; cursor: default; }

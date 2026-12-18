@@ -93,10 +93,25 @@ jobs:
       - name: Syntax-check the browser code
         # No bundler and no framework, so this is the whole build: every
         # script the pages load has to parse.
+        #
+        # `node --check` decides module vs script by file extension, and the
+        # HUD modules are .js served with type="module" — so they are copied
+        # to .mjs for the check. Renaming them for real would mean teaching
+        # the static server a MIME type for .mjs, which is a worse trade than
+        # two lines here.
         run: |
-          for f in src/jarvis/web/static/*.js overlay/src/*.js; do
-            node --check "$f" && echo "ok   $f"
+          status=0
+          for f in src/jarvis/web/static/*.js src/jarvis/web/static/hud/*.js overlay/src/*.js; do
+            [ -e "$f" ] || continue
+            if grep -qE "^(export|import) " "$f"; then
+              cp "$f" "/tmp/$(basename "$f" .js).mjs"
+              node --check "/tmp/$(basename "$f" .js).mjs" || status=1
+            else
+              node --check "$f" || status=1
+            fi
+            [ $status -eq 0 ] && echo "ok   $f"
           done
+          exit $status
       - name: Validate JSON and manifests
         run: |
           for f in src/jarvis/web/static/manifest.webmanifest \

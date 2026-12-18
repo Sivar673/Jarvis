@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Arc Core — states</title>
+    <link rel="stylesheet" href="tokens.css" />
+    <style>
+      body { margin: 0; background: var(--void); color: var(--text);
+             font-family: var(--font-ui); }
+      .wrap { max-width: 1100px; margin: 0 auto; padding: 32px 20px 60px; }
+      h1 { font-family: var(--font-hud); font-size: 18px; letter-spacing: .12em;
+           text-transform: uppercase; color: var(--arc); margin: 0 0 4px; }
+      .sub { color: var(--text-dim); font-size: 13px; margin: 0 0 28px; }
+      .grid { display: grid; gap: 18px;
+              grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
+      .cell { padding: 20px 14px 16px; text-align: center; }
+      .mount { display: flex; justify-content: center; min-height: 180px;
+               align-items: center; }
+      .name { margin-top: 10px; }
+      .controls { margin-top: 26px; display: flex; gap: 8px; flex-wrap: wrap; }
+    </style>
+  </head>
+  <body>
+    <div class="wrap">
+      <h1>Arc Core</h1>
+      <p class="sub">Every runtime state, live. Same component on the desktop app, the overlay, the phone and the site.</p>
+      <div class="grid" id="grid"></div>
+      <div class="controls">
+        <button class="hud-button" data-kind="primary" id="pulse">Emit data tick</button>
+        <button class="hud-button" id="louder">Raise mic level</button>
+        <button class="hud-button" id="quieter">Lower mic level</button>
+      </div>
+    </div>
+    <script type="module">
+      import { ArcCore, ARC_STATES } from "./arccore.js";
+
+      const grid = document.getElementById("grid");
+      const cores = [];
+      for (const state of ARC_STATES) {
+        const cell = document.createElement("div");
+        cell.className = "cell hud-panel hud-chamfer hud-reticle";
+        const mount = document.createElement("div");
+        mount.className = "mount";
+        const name = document.createElement("div");
+        name.className = "hud-label name";
+        name.textContent = state.replace(/_/g, " ");
+        cell.appendChild(mount);
+        cell.appendChild(name);
+        grid.appendChild(cell);
+        const core = new ArcCore(mount, { size: 170, state });
+        core.setAudioLevel(0.45);
+        cores.push(core);
+      }
+      let level = 0.45;
+      document.getElementById("pulse").onclick = () => cores.forEach(c => c.pulse());
+      document.getElementById("louder").onclick = () => {
+        level = Math.min(1, level + 0.2); cores.forEach(c => c.setAudioLevel(level));
+      };
+      document.getElementById("quieter").onclick = () => {
+        level = Math.max(0, level - 0.2); cores.forEach(c => c.setAudioLevel(level));
+      };
+    </script>
+  </body>
+</html>
