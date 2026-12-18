@@ -111,6 +111,12 @@ NEVER_AUTOMATIC: frozenset[str] = frozenset({
     "browser.click",
     "browser.fill",
     "browser.press",
+    # Scanning the machine is a read, and reads are usually auto-tier here.
+    # This one is not like `fs.read`: it is bounded only by a clock, it ranges
+    # over the whole home directory, and what it produces is durable and goes
+    # into every later prompt. "Learn everything about me" is not something a
+    # standing grant should cover, in any mode.
+    "profile.scan",
 })
 """Tools no mode will ever grant, whatever their tier says.
 

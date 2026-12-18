@@ -20,3 +20,4 @@ overlay/src-tauri/target/
 # Scratch area for trying Jarvis out. Inside a root on purpose; ignored
 # so test writes do not dirty the tree.
 sandbox/
+profile.json

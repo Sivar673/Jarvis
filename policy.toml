@@ -431,3 +431,27 @@ tier = "auto"
 [[tools]]
 tool = "browser.close"
 tier = "auto"
+
+# -- the profile -----------------------------------------------------------
+#
+# Scanning is a read, and reads are auto-tier almost everywhere above. This
+# one is not like `fs.read`, which names the single file it wants: it ranges
+# over the whole home directory, it is bounded only by a clock, and what it
+# produces is durable and enters every later prompt. The user should be asked
+# the first time and asked again whenever it is refreshed, so `confirm`, and
+# `NEVER_AUTOMATIC` in autonomy.py so no mode can grant it standing.
+#
+# Reading the profile back is auto. It discloses nothing the prompt is not
+# already carrying, and someone asking "what do you know about me?" should
+# not have to approve the answer.
+
+[[tools]]
+tool = "profile.scan"
+tier = "confirm"
+note = """Walks the home directory. Never opens a file: facts come from fixed
+commands, directory names and the existence of marker files, so no prose on
+disk can reach a profile that will sit in every prompt. See profile.py."""
+
+[[tools]]
+tool = "profile.show"
+tier = "auto"
