@@ -329,3 +329,52 @@ llama3.1:8b still answers by calling a tool. Measured directly against
 Ollama, native tool calls arrive correctly in both streaming and
 non-streaming mode, so the plumbing is sound and the 8B model is the
 limitation.
+
+## D14 — Claude speaks its own wire format, and the router is a lookup table
+
+Rithish will have an API key tomorrow, and llama3.1:8b has reached the end
+of what prompt work can fix for it. `AnthropicProvider` is its own class
+because the Messages API differs from the OpenAI shape in four ways, each of
+which fails silently rather than loudly:
+
+- The system prompt is a **top-level field**. Sent as a message it is
+  ignored, and Jarvis's entire tool contract and trust boundary are in that
+  prompt.
+- `max_tokens` is **required** — no default to fall back on.
+- Tools take `input_schema`, and names must match `^[a-zA-Z0-9_-]{1,64}$`,
+  so `fs.read` goes through the same wire-name mapping Groq already uses.
+- Streaming is **typed events**; tool arguments arrive as `input_json_delta`
+  fragments that must be accumulated against their block index.
+
+Each of the four has a test that fails when the behaviour is mutated out.
+
+**Raw HTTP, not the `anthropic` SDK.** Every other provider here is
+hand-rolled over httpx behind one `Provider` interface, and adding an SDK
+for one of six would mean two ways of doing the same thing, a dependency on
+a local-first tool, and a second place where streaming and errors are
+handled. The house style wins; if a second Anthropic-specific feature ever
+needs the SDK, that is the moment to reconsider.
+
+**Thinking is left unset.** On the 5-series it is on by default and
+adaptive, and `{"type": "disabled"}` or a `budget_tokens` is rejected
+outright. Depth is `output_config.effort`, set per task by the router rather
+than hard-coded here.
+
+### The router
+
+Five tasks — VOICE, CHAT, DEEP, CLASSIFY, INDEX — and a lookup table. Not a
+scheduler, not a learned policy: when an answer disappoints, the first
+question is "which model wrote that?", and it must be answerable from the
+task alone.
+
+**INDEX never leaves the machine, under any key combination.** That is a
+different line from the profile's. Rithish decided his profile and context
+may go to a hosted model and `sensitivity.py` guards that; indexing is a
+sweep of the whole machine rather than a few facts chosen for one prompt,
+so it would ship far more than any turn asks for. Embeddings are also the
+one job a small local model does well. A test asserts it for every
+combination of keys.
+
+Degradation is explicit. `explain()` prints every route with its reason,
+because a silent fallback is how an hour disappears debugging quality
+before anyone notices every request went to an 8B model.

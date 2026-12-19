@@ -291,6 +291,138 @@ class OpenRouterProvider(_OpenAIShaped):
     setup_hint = "Free tier. Models with a `:free` suffix cost nothing."
 
 
+@register("anthropic")
+class AnthropicProvider(Provider):
+    """Claude. Its own wire format, so its own class.
+
+    Four things differ from the OpenAI shape enough to matter, and each one
+    is a silent failure rather than a loud one if you get it wrong:
+
+    - **The system prompt is a top-level field**, not a message with
+      `role: "system"`. Sent as a message it is either rejected or quietly
+      treated as the user talking, and Jarvis's entire tool contract and
+      trust boundary live in that prompt.
+    - **`max_tokens` is required.** There is no default to fall back on.
+    - **Tool schemas use `input_schema`**, and tool names must match
+      `^[a-zA-Z0-9_-]{1,64}$`, so the dots in `fs.read` have to go through
+      the same wire-name mapping the OpenAI-shaped providers use.
+    - **Streaming is typed events**, not one delta shape. Tool arguments
+      arrive as `input_json_delta` fragments that have to be accumulated
+      against the block index they belong to.
+
+    Thinking is left unset on purpose. On current Claude models it is on by
+    default and adaptive, and sending `{"type": "disabled"}` or a
+    `budget_tokens` is rejected outright on the 5-series. Depth belongs to
+    `output_config.effort`, which the router sets per task rather than this
+    class hard-coding one answer for every kind of work.
+    """
+
+    name = "anthropic"
+    needs_key = True
+    supports_tools = True
+    default_model = "claude-opus-5-5"
+    default_base = "https://api.anthropic.com/v1"
+    api_version = "2023-06-01"
+    help_url = "https://console.anthropic.com/settings/keys"
+    setup_hint = ("Paid, no free tier. Create a key at console.anthropic.com "
+                  "— it is a different account from claude.ai.")
+
+    def _key(self) -> str:
+        return self.config.api_key or key_from_env("ANTHROPIC_API_KEY")
+
+    def available(self) -> tuple[bool, str]:
+        if not self._key():
+            return False, "no API key set (or $ANTHROPIC_API_KEY)"
+        return True, "key present"
+
+    def generate(self, messages: list[Message],
+                 tools: list[dict] | None = None) -> Iterator[Chunk]:
+        key = self._key()
+        if not key:
+            raise LLMError("anthropic: no API key configured", provider=self.name)
+        base = (self.config.base_url or self.default_base).rstrip("/")
+
+        # Claude takes the system prompt beside the conversation, not inside
+        # it. Several system messages are joined rather than dropped: losing
+        # one silently would strip a rule the broker's behaviour depends on.
+        system = "\n\n".join(m.content for m in messages if m.role == "system")
+        turns = [m.to_wire() for m in messages if m.role != "system"]
+
+        payload: dict = {
+            "model": self.config.model or self.default_model,
+            "messages": turns,
+            "max_tokens": self.config.max_tokens,
+            "stream": True,
+        }
+        if system:
+            payload["system"] = system
+        effort = (self.config.extra or {}).get("effort")
+        if effort:
+            # Depth per task, set by the router. Claude 5-series models
+            # reject a thinking budget outright; effort is the control.
+            payload["output_config"] = {"effort": effort}
+        if tools:
+            payload["tools"] = [
+                {"name": tool_name_to_wire(t["name"]),
+                 "description": t.get("description", ""),
+                 "input_schema": (t.get("parameters")
+                                  or {"type": "object", "properties": {}})}
+                for t in tools
+            ]
+
+        pending: dict[int, dict[str, str]] = {}
+        try:
+            with httpx.stream("POST", f"{base}/messages", json=payload,
+                              headers={"x-api-key": key,
+                                       "anthropic-version": self.api_version},
+                              timeout=TIMEOUT) as response:
+                if response.status_code >= 400:
+                    response.read()
+                    # Status only: the body echoes the request, and the
+                    # request carries the system prompt and the user's data.
+                    raise LLMError(
+                        f"anthropic returned HTTP {response.status_code}",
+                        provider=self.name)
+                for line in response.iter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    try:
+                        frame = json.loads(line[5:].strip())
+                    except json.JSONDecodeError:
+                        continue
+                    kind = frame.get("type")
+
+                    if kind == "content_block_start":
+                        block = frame.get("content_block", {})
+                        if block.get("type") == "tool_use":
+                            pending[frame.get("index", 0)] = {
+                                "name": block.get("name", ""), "args": ""}
+                    elif kind == "content_block_delta":
+                        delta = frame.get("delta", {})
+                        if delta.get("type") == "text_delta":
+                            piece = delta.get("text") or ""
+                            if piece:
+                                yield Chunk(piece)
+                        elif delta.get("type") == "input_json_delta":
+                            slot = pending.get(frame.get("index", 0))
+                            if slot is not None:
+                                slot["args"] += delta.get("partial_json") or ""
+                    elif kind == "message_stop":
+                        break
+                    elif kind == "error":
+                        raise LLMError(
+                            "anthropic: "
+                            f"{frame.get('error', {}).get('type', 'stream error')}",
+                            provider=self.name)
+        except httpx.HTTPError as exc:
+            raise LLMError(f"anthropic request failed: {type(exc).__name__}",
+                           provider=self.name) from None
+
+        for call in _finish_calls(pending):
+            yield Chunk("", tool_calls=(call,))
+        yield Chunk("", done=True)
+
+
 @register("gemini")
 class GeminiProvider(Provider):
     """Google's free tier. Its own wire format, so its own class."""
