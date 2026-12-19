@@ -38,14 +38,15 @@ from __future__ import annotations
 import json
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
 from jarvis.approval import ApprovalPrompt
 from jarvis.broker import Broker, ToolRequest
 from jarvis.errors import ApprovalRequired, Denied, KillSwitchEngaged
-from jarvis.llm import LLMError, Message, Provider
+from jarvis.llm import LLMError, Message, Provider, build_provider
+from jarvis.llm.router import Router, Task
 from jarvis.llm.base import ToolCall
 from jarvis.provenance import Channel, TurnContext, digest_args
 from jarvis.rag import KnowledgeIndex
@@ -194,10 +195,24 @@ class Agent:
         provider: Provider,
         servers: Iterable[ToolServer] = (),
         index: KnowledgeIndex | None = None,
+        *,
+        # Keyword-only, and after the existing parameters, because adding it
+        # between `provider` and `servers` silently rebound every positional
+        # caller: `Agent(settings, broker, provider, self.servers)` passed
+        # the server list as the router, leaving the agent with no tools and
+        # 17 tests reporting "no such tool 'fs.read'. Available: ".
+        router: "Router | None" = None,
     ):
         self.settings = settings
         self.broker = broker
         self.provider = provider
+        # The router decides which model answers which kind of turn; this
+        # provider stays the default and the fallback. A router that cannot
+        # produce a usable provider for a task must never fail the turn —
+        # degrading to the configured model is always better than not
+        # answering.
+        self.router = router
+        self._routed: dict[tuple[str, str, str], Provider] = {}
         self.index = index
         self.history: list[Message] = []
         self.autonomy_state: Any = None
@@ -292,7 +307,58 @@ class Agent:
                          f"need and they will be listed)")
         return "\n".join(shown)
 
-    def tool_summary(self, query: str = "") -> str:
+    def provider_for(self, task: "Task | None") -> Provider:
+        """The provider this turn should use.
+
+        Built lazily and cached by (provider, model, effort), because a
+        voice turn and a chat turn alternate and rebuilding an HTTP client
+        for each one would pay a connection setup on every utterance.
+
+        A route to a provider with no key degrades to the configured one.
+        That is the common case rather than an edge: the settings file holds
+        one provider's key, so routing to Anthropic works when
+        `ANTHROPIC_API_KEY` is in the environment or Anthropic is the
+        configured provider, and otherwise quietly stays where it is.
+        """
+        if task is None or self.router is None:
+            return self.provider
+
+        route = self.router.route(task)
+        key = (route.provider, route.model, route.effort or "")
+        if key in self._routed:
+            return self._routed[key]
+
+        try:
+            base = self.settings.provider_config()
+            extra = dict(base.extra or {})
+            if route.effort:
+                extra["effort"] = route.effort
+            # `replace`, not assignment: ProviderConfig is frozen, and
+            # mutating it raises FrozenInstanceError — which the `except`
+            # below swallowed, so the router silently never routed and
+            # every turn used the configured model while reporting nothing.
+            config = replace(
+                base, name=route.provider, model=route.model, extra=extra,
+                # Another provider's key is not in settings — there is room
+                # for one. `available()` falls back to the environment,
+                # which is where a second provider's key lives.
+                api_key=(base.api_key
+                         if route.provider == self.settings.provider else ""))
+
+            built = build_provider(config)
+            ok, _why = built.available()
+            if not ok:
+                self._routed[key] = self.provider
+                return self.provider
+        except Exception:                                    # noqa: BLE001
+            self._routed[key] = self.provider
+            return self.provider
+
+        self._routed[key] = built
+        return built
+
+    def tool_summary(self, query: str = "",
+                     provider: Provider | None = None) -> str:
         """What the prompt says about tools, given what the API already said.
 
         Native providers get names and tiers only — the tier is the one thing
@@ -301,7 +367,8 @@ class Agent:
         broker will stop. Text-protocol providers get the full catalogue,
         because for them the prompt is the only channel there is.
         """
-        if not self.provider.supports_tools:
+        provider = provider or self.provider
+        if not provider.supports_tools:
             return self.tool_catalogue(query)
         lines = []
         for name in sorted(self._servers):
@@ -393,11 +460,17 @@ class Agent:
 
     def respond(self, user_text: str, turn: TurnContext, *,
                 on_chunk: Callable[[str], None] | None = None,
-                on_step: Callable[["Step"], None] | None = None) -> AgentTurn:
+                on_step: Callable[["Step"], None] | None = None,
+                task: Task | None = None) -> AgentTurn:
         started = time.perf_counter()
         result = AgentTurn()
         emit = on_step or (lambda step: None)
         seen_calls: list[str] = []
+
+        # Once per turn, not per round. A model that changed between tool
+        # rounds would leave half a conversation written by one model and
+        # half by another, with the second unable to account for the first.
+        provider = self.provider_for(task)
 
         knowledge, result.citations = self.retrieve(user_text, turn)
         # A provider with native tool calling has already been handed every
@@ -408,7 +481,8 @@ class Agent:
         # hybrid of the two formats, in content rather than through the
         # tool-call channel. One description of the tools, or the model
         # splits the difference.
-        system = SYSTEM_PROMPT.format(tools=self.tool_summary(user_text),
+        system = SYSTEM_PROMPT.format(
+            tools=self.tool_summary(user_text, provider=provider),
                                       profile=self.profile(turn),
                                       knowledge=knowledge)
         self.history.append(Message("user", user_text))
@@ -421,7 +495,7 @@ class Agent:
                         + self.history[-MAX_HISTORY_MESSAGES:]
                         + working)
             try:
-                text, native = self._stream(messages, on_chunk)
+                text, native = self._stream(messages, on_chunk, provider)
             except LLMError as exc:
                 result.error = str(exc)
                 break
@@ -530,12 +604,14 @@ class Agent:
                 f"unsummarised:\n\n{excerpt}")
 
     def _stream(self, messages: list[Message],
-                on_chunk: Callable[[str], None] | None
+                on_chunk: Callable[[str], None] | None,
+                provider: Provider | None = None
                 ) -> tuple[str, list[ToolCall]]:
+        provider = provider or self.provider
         pieces: list[str] = []
         calls: list[ToolCall] = []
-        tools = self.tool_schemas() if self.provider.supports_tools else None
-        for chunk in self.provider.generate(messages, tools):
+        tools = self.tool_schemas() if provider.supports_tools else None
+        for chunk in provider.generate(messages, tools):
             if chunk.text:
                 pieces.append(chunk.text)
                 if on_chunk:

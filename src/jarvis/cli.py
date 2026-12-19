@@ -63,6 +63,14 @@ def main(argv: list[str] | None = None) -> int:
                           "for why that is not a permission control.")
     web.add_argument("--port", type=int, default=8765)
 
+    overlay = sub.add_parser(
+        "overlay", help="run the broker service and the desktop overlay")
+    overlay.add_argument("--no-ui", action="store_true",
+                         help="broker service only; attach an overlay later")
+    overlay.add_argument("--binary", default=None,
+                         help="path to jarvis-overlay (default: the release "
+                              "build under overlay/src-tauri/target)")
+
     pairp = sub.add_parser("pair", help="show the link that pairs your phone")
     pairp.add_argument("--port", type=int, default=8765)
 
@@ -170,6 +178,56 @@ def main(argv: list[str] | None = None) -> int:
         for action in pending:
             print(action.describe())
             print()
+        return 0
+
+    if args.cmd == "overlay":
+        import signal
+        import subprocess
+
+        from jarvis.service.server import BrokerService
+
+        # The overlay is a separate process that talks to the broker over a
+        # unix socket, and nothing started that socket. Until now the only
+        # way to see the overlay was a scratch script — which is how I ran
+        # it, and exactly the kind of step that never makes it into anyone
+        # else's hands.
+        default_binary = (Path(__file__).resolve().parent.parent.parent
+                          / "overlay" / "src-tauri" / "target" / "release"
+                          / "jarvis-overlay")
+        binary = Path(args.binary) if args.binary else default_binary
+
+        service = BrokerService(cfg)
+        with service.running() as address:
+            print(f"broker listening on {address}")
+            if args.no_ui:
+                print("no overlay started (--no-ui). Ctrl-C to stop.")
+                try:
+                    signal.pause()
+                except KeyboardInterrupt:
+                    print()
+                return 0
+
+            if not binary.exists():
+                print(f"\nNo overlay binary at {binary}", file=sys.stderr)
+                print("Build it first:\n"
+                      "  cd overlay/src-tauri && cargo build --release",
+                      file=sys.stderr)
+                return 4
+
+            print(f"starting {binary.name}  (hotkey: Cmd+Shift+J)")
+            # Inherits stdout so the overlay's own logging is visible: a
+            # silent child that failed to connect looks identical to one
+            # that is working and waiting.
+            child = subprocess.Popen([str(binary)], shell=False)
+            try:
+                child.wait()
+            except KeyboardInterrupt:
+                print("\nstopping.")
+                child.terminate()
+                try:
+                    child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
         return 0
 
     if args.cmd == "pair":

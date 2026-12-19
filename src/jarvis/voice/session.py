@@ -128,6 +128,10 @@ def run_voice(cfg, settings, *, wake_words: list[str] | None = None,
     from jarvis.web.app import JarvisApp
 
     jarvis = JarvisApp(cfg, settings)
+    route = jarvis.agent.router
+    if route is not None:
+        print(f"voice goes to {route.route(__import__('jarvis.llm.router',
+              fromlist=['Task']).Task.VOICE).describe()}", file=sys.stderr)
 
     words = list(wake_words or ["hey_jarvis"])
     spoken = words[0].replace("_", " ")

@@ -27,7 +27,7 @@ class SlowAgent:
         self.finished = threading.Event()
         self.saw: str | None = None
 
-    def respond(self, text, turn, *, on_chunk=None, on_step=None):
+    def respond(self, text, turn, *, on_chunk=None, on_step=None, task=None):
         self.saw = text
         for chunk in self.chunks:
             time.sleep(self.delay)
@@ -111,7 +111,7 @@ def test_each_utterance_gets_its_own_turn():
 
 def test_an_agent_that_raises_is_spoken_not_swallowed():
     class Exploding:
-        def respond(self, text, turn, *, on_chunk=None, on_step=None):
+        def respond(self, text, turn, *, on_chunk=None, on_step=None, task=None):
             raise RuntimeError("provider timed out")
 
     new_turn, _ = _turn_factory()

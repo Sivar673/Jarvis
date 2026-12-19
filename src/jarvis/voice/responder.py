@@ -79,10 +79,16 @@ class AgentResponder:
 
         def work() -> None:
             try:
+                from jarvis.llm.router import Task
+
                 result = self._agent.respond(
                     text, turn,
                     on_chunk=chunks.put,
                     on_step=self._on_step,
+                    # A spoken turn is latency-bound: the user is standing
+                    # there waiting for sound. The router sends it to the
+                    # fast model; see llm/router.py.
+                    task=Task.VOICE,
                 )
                 self.last_turn = result
             except Exception as exc:          # noqa: BLE001

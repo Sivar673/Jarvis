@@ -20,6 +20,8 @@ then: localhost, and no authentication, stated rather than implied.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import json
 import queue
 import secrets
@@ -39,6 +41,7 @@ from jarvis.config import PolicyConfig
 from jarvis.device import host
 from jarvis.killswitch import KillSwitch
 from jarvis.llm import ProviderConfig, build_provider, known_providers
+from jarvis.llm.router import Router, Task
 from jarvis.provenance import TurnContext
 from jarvis.rag import KnowledgeIndex, load_document, load_folder
 from jarvis.servers import fs as fs_server
@@ -148,7 +151,33 @@ class JarvisApp:
     def _build_agent(self) -> Agent:
         provider = build_provider(self.settings.provider_config())
         return Agent(self.settings, self.broker, provider, self.servers,
-                     index=self.index)
+                     index=self.index, router=self._build_router())
+
+    def _build_router(self) -> Router:
+        """A router that knows which providers actually have a key.
+
+        Availability is asked of each provider rather than assumed from the
+        settings file, because a provider that is not the configured one can
+        still have its key in the environment — which is the only place a
+        second provider's key can live, settings having room for one.
+        """
+        available = set()
+        for name in known_providers():
+            try:
+                base = self.settings.provider_config()
+                config = replace(
+                    base, name=name,
+                    api_key=(base.api_key if name == self.settings.provider
+                             else ""))
+                ok, _why = build_provider(config).available()
+                if ok:
+                    available.add(name)
+            except Exception:                                # noqa: BLE001
+                continue
+        return Router(available=frozenset(available),
+                      fallback_provider=self.settings.provider,
+                      fallback_model=self.settings.model,
+                      local_embed_model=self.settings.rag.embed_model)
 
     def rebuild(self) -> None:
         self.index = KnowledgeIndex(self._index_path(), embed=self._embed_fn())
@@ -331,7 +360,8 @@ def build_app(config: PolicyConfig | None = None,
                         answer = state.agent.respond(
                             request.message, turn,
                             on_chunk=lambda piece: chunks.put(("chunk", piece)),
-                            on_step=lambda step: chunks.put(("step", step.to_wire())))
+                            on_step=lambda step: chunks.put(("step", step.to_wire())),
+                            task=Task.CHAT)
                     result["turn"] = answer
                 except Exception as exc:  # noqa: BLE001 - surface, never hang
                     result["error"] = f"{type(exc).__name__}: {exc}"
