@@ -12,7 +12,7 @@
   "base_url": "",
   "max_tokens": 2048,
   "model": "llama3.1:8b",
-  "onboarded": true,
+  "onboarded": false,
   "provider": "ollama",
   "rag": {
     "embed_model": "nomic-embed-text",

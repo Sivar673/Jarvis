@@ -22,3 +22,7 @@ overlay/src-tauri/target/
 sandbox/
 profile.json
 profile.md
+
+# Holds the access token and your provider API key. User state, not
+# project config: a fresh clone writes its own.
+settings.json

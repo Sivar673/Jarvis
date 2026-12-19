@@ -109,7 +109,17 @@ class Settings:
         return Settings(**known, autonomy=autonomy, rag=rag, path=path)
 
     def save(self) -> None:
-        """0600 from creation. It holds API keys."""
+        """0600, enforced on every write. It holds API keys.
+
+        The mode argument to `os.open` applies only when the file is
+        *created*. A settings.json that arrived some other way — checked out
+        by git, copied from a backup, restored by a sync tool — keeps the
+        mode it arrived with, and this one arrived 0644. It held an access
+        token that is bearer-equivalent and a field for a provider API key,
+        world-readable, under a docstring claiming 0600.
+
+        So the chmod is unconditional rather than left to creation.
+        """
         self.path.parent.mkdir(parents=True, exist_ok=True)
         payload = {k: v for k, v in asdict(self).items() if k != "path"}
         blob = json.dumps(payload, indent=2, sort_keys=True, default=str)
@@ -118,6 +128,7 @@ class Settings:
             os.write(fd, blob.encode())
         finally:
             os.close(fd)
+        os.chmod(self.path, 0o600)
 
     # -- views -----------------------------------------------------------
 

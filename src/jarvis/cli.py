@@ -63,6 +63,9 @@ def main(argv: list[str] | None = None) -> int:
                           "for why that is not a permission control.")
     web.add_argument("--port", type=int, default=8765)
 
+    pairp = sub.add_parser("pair", help="show the link that pairs your phone")
+    pairp.add_argument("--port", type=int, default=8765)
+
     scanp = sub.add_parser("scan", help="learn about this machine")
     scanp.add_argument("--deep", action="store_true",
                        help="the whole home directory, not a shallow pass")
@@ -167,6 +170,23 @@ def main(argv: list[str] | None = None) -> int:
         for action in pending:
             print(action.describe())
             print()
+        return 0
+
+    if args.cmd == "pair":
+        from jarvis.pairing import advice, app_link, best_address, pairing_link
+        from jarvis.settings import Settings
+
+        settings = Settings.load()
+        token = settings.ensure_access_token()
+        settings.save()
+        address = best_address()
+
+        print(f"Pair your phone ({address.kind}: {address.detail})\n")
+        print(f"  {pairing_link(address, args.port, token)}")
+        print(f"  {app_link(address, args.port, token)}\n")
+        for line in advice(address):
+            print(f"  {line}")
+        print(f"\n  Serve it with:  jarvis web --host 0.0.0.0 --port {args.port}")
         return 0
 
     if args.cmd == "scan":
