@@ -21,3 +21,4 @@ overlay/src-tauri/target/
 # so test writes do not dirty the tree.
 sandbox/
 profile.json
+profile.md

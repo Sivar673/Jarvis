@@ -63,6 +63,12 @@ def main(argv: list[str] | None = None) -> int:
                           "for why that is not a permission control.")
     web.add_argument("--port", type=int, default=8765)
 
+    scanp = sub.add_parser("scan", help="learn about this machine")
+    scanp.add_argument("--deep", action="store_true",
+                       help="the whole home directory, not a shallow pass")
+    scanp.add_argument("--show", action="store_true",
+                       help="print the document and exit, scanning nothing")
+
     voice = sub.add_parser("voice", help="talk to Jarvis out loud")
     voice.add_argument("--wake", action="append", metavar="WORD",
                        help="wake word, repeatable. Default: hey_jarvis")
@@ -161,6 +167,28 @@ def main(argv: list[str] | None = None) -> int:
         for action in pending:
             print(action.describe())
             print()
+        return 0
+
+    if args.cmd == "scan":
+        from jarvis.audit import AuditLog
+        from jarvis.broker import Broker
+        from jarvis.profile import scan as run_scan
+        from jarvis.servers import introspect
+
+        broker = Broker(cfg, audit=AuditLog(cfg.audit_path))
+        path = introspect.document_path(broker)
+        if args.show:
+            print(path.read_text() if path.exists() else "(no profile yet)")
+            return 0
+        result = run_scan(deep=args.deep)
+        introspect._store(broker, result)
+        doc = introspect.document(broker)
+        print(f"{len(doc.facts)} fact(s) in {path}")
+        if result.withheld:
+            print(f"{result.withheld} withheld as too sensitive to send")
+        if doc.tombstones:
+            print(f"{len(doc.tombstones)} you removed, not relearned")
+        print("Edit that file to delete anything. It will stay deleted.")
         return 0
 
     if args.cmd == "voice":

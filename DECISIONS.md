@@ -378,3 +378,45 @@ combination of keys.
 Degradation is explicit. `explain()` prints every route with its reason,
 because a silent fallback is how an hour disappears debugging quality
 before anyone notices every request went to an 8B model.
+
+## D15 — The document the user owns, and why deletion is the hard part
+
+Rithish wants Jarvis to see everything on his Mac without picking folders,
+and all of it kept "in one local document he can edit to delete anything."
+
+The document is easy. Making the edits *survive* is the design.
+
+The obvious implementation rescans and overwrites, and then deleting a line
+achieves nothing — it returns at the next scan and the user learns the
+delete is a lie. That is worse than no document, because it looks like
+control. So `profiledoc.py` keeps three things apart: what the last scan
+wrote, what is in the file now, and what the user has removed. A key in the
+first but not the second was deleted, and goes to a tombstone list that no
+scan may override. A key whose value differs is a *correction*: the user's
+wording wins and keeps winning.
+
+**Deep mode emits one fact per project.** `projects.names` is capped at 120
+characters and truncates, so on a machine with 40 projects a user who wants
+one forgotten has nothing to delete. A summary is not a list you can act on.
+
+**The prompt reads the document, not the scan.** A deleted line must stop
+reaching the model immediately — not at the next scan, not after a restart.
+The JSON remains the machine's record of what the last scan found, which is
+what makes deletion detectable at all.
+
+### The bug this nearly shipped with
+
+An absent document and an empty one are not the same thing, and `merge`
+could not tell them apart. The first deep scan beside an existing JSON
+record read "no file" as "the user deleted all 23 facts" and buried his
+name, email, login and machine specs under `## Removed by you` — while
+printing success.
+
+Every unit test missed it, because each one round-tripped through the file
+format first, which always produces a document that existed. It showed up
+within seconds of running the thing against the real machine and reading
+the output. `ProfileDocument.existed` now carries the distinction, and two
+tests pin both sides of it.
+
+The rule that keeps earning its place: run it on real data and read what it
+actually wrote.

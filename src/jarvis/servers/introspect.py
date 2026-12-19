@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Any
 
 from jarvis.broker import Broker, Grant
+from jarvis.profiledoc import DOCUMENT_NAME, ProfileDocument
 from jarvis.profile import Fact, ScanResult, scan
 from jarvis.provenance import Channel
 from jarvis.servers.base import ToolServer
@@ -57,6 +58,15 @@ PROFILE_FILE = "profile.json"
 def profile_path(broker: Broker) -> Path:
     """Beside the audit log and the memory store. Never model-supplied."""
     return broker.config.audit_path.parent / PROFILE_FILE
+
+
+def document_path(broker: Broker) -> Path:
+    """The file the user edits. Beside the JSON, never model-supplied."""
+    return broker.config.audit_path.parent / DOCUMENT_NAME
+
+
+def document(broker: Broker) -> ProfileDocument:
+    return ProfileDocument.read(document_path(broker))
 
 
 def load(broker: Broker) -> dict[str, Any]:
@@ -86,6 +96,22 @@ def render(stored: dict[str, Any], *, limit: int = 60) -> str:
 
 
 def _store(broker: Broker, result: ScanResult) -> Path:
+    """Write both halves: the machine record and the document the user owns.
+
+    The JSON records what *this scan* found, which is what makes deletion
+    detectable — without a record of what was last written, a line missing
+    from the document is indistinguishable from a line that never existed,
+    and the user's deletions cannot be told from new discoveries.
+    """
+    scanned = {f.key: f.value for f in result.facts}
+    previous = load(broker)
+    written = {f["key"]: f["value"] for f in previous.get("facts", [])
+               if isinstance(f, dict) and "key" in f and "value" in f}
+
+    doc_path = document_path(broker)
+    merged = ProfileDocument.read(doc_path).merge(scanned, written=written)
+    merged.write(doc_path)
+
     path = profile_path(broker)
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {

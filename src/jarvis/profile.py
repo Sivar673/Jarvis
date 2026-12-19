@@ -100,6 +100,17 @@ MAX_DIR_ENTRIES = 400
 COMMAND_TIMEOUT = 3.0
 DEFAULT_BUDGET = 12.0
 
+# Deep mode: "see everything on my Mac", no folder picking. The limits move,
+# the rules do not — the denylist, the no-file-reads guarantee and the
+# sensitivity sieve all still apply, and a deeper walk makes them matter
+# more rather than less, because depth 6 reaches the folders where people
+# actually keep tax returns.
+DEEP_PROJECTS = 250
+DEEP_APPS = 250
+DEEP_DEPTH = 6
+DEEP_DIR_ENTRIES = 2000
+DEEP_BUDGET = 120.0
+
 DENIED_NAMES = frozenset({
     # Credentials and keys. Never descended into, never named in a fact.
     ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".docker", ".netrc",
@@ -301,7 +312,7 @@ def _applications(limit: int = MAX_APPS) -> list[Fact]:
         return []
     try:
         names = sorted(
-            p.stem for p in list(folder.iterdir())[:MAX_DIR_ENTRIES]
+            p.stem for p in list(folder.iterdir())[:DEEP_DIR_ENTRIES]
             if p.suffix == ".app"
         )
     except OSError:
@@ -331,7 +342,8 @@ def _markers_in(folder: Path) -> list[str]:
     return found
 
 
-def _projects(home: Path, deadline: float) -> tuple[list[Fact], bool, int]:
+def _projects(home: Path, deadline: float, *, deep: bool = False
+              ) -> tuple[list[Fact], bool, int]:
     """Folders that look like code, by name and detected stack.
 
     Breadth-first to a shallow depth, because a project is almost always near
@@ -342,13 +354,16 @@ def _projects(home: Path, deadline: float) -> tuple[list[Fact], bool, int]:
     queue: list[tuple[Path, int]] = [(home, 0)]
     exhausted = False
 
-    while queue and len(found) < MAX_PROJECTS:
+    max_projects = DEEP_PROJECTS if deep else MAX_PROJECTS
+    max_entries = DEEP_DIR_ENTRIES if deep else MAX_DIR_ENTRIES
+    max_depth = DEEP_DEPTH if deep else MAX_DEPTH
+    while queue and len(found) < max_projects:
         if time.monotonic() > deadline:
             exhausted = True
             break
         folder, depth = queue.pop(0)
         try:
-            entries = [p for p in list(folder.iterdir())[:MAX_DIR_ENTRIES]
+            entries = [p for p in list(folder.iterdir())[:max_entries]
                        if p.is_dir() and not _denied(p.name)]
         except OSError:
             continue
@@ -357,7 +372,7 @@ def _projects(home: Path, deadline: float) -> tuple[list[Fact], bool, int]:
             if stacks:
                 found.append((child.name, stacks))
                 continue          # a project is a leaf; do not walk into it
-            if depth + 1 < MAX_DEPTH:
+            if depth + 1 < max_depth:
                 queue.append((child, depth + 1))
 
     if not found:
@@ -371,18 +386,56 @@ def _projects(home: Path, deadline: float) -> tuple[list[Fact], bool, int]:
         Fact("projects.names", names, "home directory walk"),
         Fact("projects.stacks", _clean(", ".join(stacks)), "marker files"),
     ]
+
+    if deep:
+        # One fact per project, because the document is edited line by line.
+        # The joined `projects.names` is capped at 120 characters and
+        # truncates with an ellipsis, so on a machine with 40 projects a
+        # user who wants Jarvis to forget one of them has nothing to delete.
+        # A summary is not a list you can act on.
+        by_name = {name: ss for name, ss in found}
+        for name in kept:
+            slug = _slug(name)
+            if not slug:
+                continue
+            stack = ", ".join(by_name.get(name, [])) or "unknown"
+            facts.append(Fact(f"project.{slug}", _clean(stack),
+                              "marker files"))
     return facts, exhausted, withheld
+
+
+_SLUG_BAD = re.compile(r"[^A-Za-z0-9_-]+")
+
+
+def _slug(name: str) -> str:
+    """A key the document's parser can read back.
+
+    Keys are matched with a restricted character set, so a project called
+    `my app (old)` would produce a line the parser silently skips — and a
+    fact that cannot be read back is a fact the user cannot delete.
+    """
+    return _SLUG_BAD.sub("-", name).strip("-")[:48]
 
 
 # -- the scan -------------------------------------------------------------
 
 
-def scan(*, home: Path | None = None, budget: float = DEFAULT_BUDGET) -> ScanResult:
+def scan(*, home: Path | None = None, budget: float | None = None,
+         deep: bool = False) -> ScanResult:
     """Learn what can be learned, within a wall-clock budget.
 
     Collectors run cheapest-first, so a budget that runs out costs the
     expensive directory walk rather than the user's own name.
+
+    `deep` is "see everything on my Mac, no folder picking": six levels
+    instead of three, 250 projects instead of 24, two minutes instead of
+    twelve seconds. Nothing else changes — the credential denylist, the
+    promise never to open a file and the sensitivity sieve all still hold,
+    and they matter *more* at depth six, which is where the folders people
+    actually keep tax returns in start to appear.
     """
+    if budget is None:
+        budget = DEEP_BUDGET if deep else DEFAULT_BUDGET
     home = home or Path.home()
     started = time.monotonic()
     deadline = started + budget
@@ -408,7 +461,8 @@ def scan(*, home: Path | None = None, budget: float = DEFAULT_BUDGET) -> ScanRes
 
     if time.monotonic() <= deadline:
         try:
-            project_facts, ran_out, withheld = _projects(home, deadline)
+            project_facts, ran_out, withheld = _projects(
+                home, deadline, deep=deep)
             result.facts.extend(project_facts)
             result.exhausted = result.exhausted or ran_out
             result.withheld += withheld

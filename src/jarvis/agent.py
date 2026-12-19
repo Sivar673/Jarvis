@@ -332,10 +332,24 @@ class Agent:
         """
         from jarvis.servers import introspect
 
+        # The document the user edits is the source of truth, not the scan
+        # that produced it. A line they deleted must stop reaching the model
+        # immediately — not at the next scan, and not after a restart. The
+        # JSON is only the machine's record of what the last scan found.
+        #
+        # Two separate attempts, not one try block: a document that cannot
+        # be read must fall through to the JSON rather than take the
+        # fallback down with it.
+        body = ""
         try:
-            body = introspect.render(introspect.load(self.broker))
+            body = introspect.document(self.broker).for_prompt()
         except Exception:                                    # noqa: BLE001
-            return ""
+            body = ""
+        if not body:
+            try:
+                body = introspect.render(introspect.load(self.broker))
+            except Exception:                                # noqa: BLE001
+                return ""
         if not body:
             return ""
         turn.ingest(Channel.FILE, "profile", body)
