@@ -1,0 +1,114 @@
+//  JarvisApp.swift
+//  The app shell: pair, then the blob.
+
+import SwiftUI
+
+@main
+struct JarvisApp: App {
+    @State private var session = JarvisSession.shared
+
+    var body: some Scene {
+        WindowGroup {
+            RootView()
+                .environment(session)
+                .preferredColorScheme(.dark)
+                // `jarvis://pair?url=…&token=…` — tapping the link the Mac
+                // prints is the whole of setup.
+                .onOpenURL { url in _ = session.pair(with: url) }
+        }
+    }
+}
+
+struct RootView: View {
+    @Environment(JarvisSession.self) private var session
+
+    var body: some View {
+        if session.isPaired {
+            ConversationView()
+        } else {
+            PairingView()
+        }
+    }
+}
+
+struct ConversationView: View {
+    @Environment(JarvisSession.self) private var session
+    @State private var draft = ""
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ArcBlobView(state: session.state,
+                        amplitude: session.amplitude,
+                        spoken: session.spoken)
+
+            HStack(spacing: 10) {
+                TextField("Ask Jarvis", text: $draft)
+                    .textFieldStyle(.plain)
+                    .padding(12)
+                    .background(Color.white.opacity(0.06))
+                    .foregroundStyle(.white)
+                    .onSubmit(send)
+
+                Button(action: send) {
+                    Image(systemName: "arrow.up.circle.fill").font(.title2)
+                }
+                .disabled(draft.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+            .padding(14)
+            .background(Color(red: 0.012, green: 0.027, blue: 0.051))
+        }
+        .background(Color(red: 0.012, green: 0.027, blue: 0.051))
+        .ignoresSafeArea(.container, edges: .top)
+    }
+
+    private func send() {
+        let message = draft.trimmingCharacters(in: .whitespaces)
+        guard !message.isEmpty else { return }
+        draft = ""
+        Task { await session.ask(message) }
+    }
+}
+
+struct PairingView: View {
+    @Environment(JarvisSession.self) private var session
+    @State private var typed = ""
+    @State private var failed = false
+
+    var body: some View {
+        VStack(spacing: 22) {
+            ArcCoreView(state: .idle).frame(width: 110, height: 110)
+
+            Text("Pair with your Mac")
+                .font(.system(.title2, design: .rounded)).foregroundStyle(.white)
+
+            Text("Run `jarvis web --host 0.0.0.0` on your Mac and open the "
+                 + "link it prints, or paste it below.")
+                .font(.footnote).foregroundStyle(.white.opacity(0.6))
+                .multilineTextAlignment(.center).padding(.horizontal, 32)
+
+            TextField("http://…?token=…", text: $typed)
+                .textFieldStyle(.plain)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .padding(12)
+                .background(Color.white.opacity(0.06))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 24)
+
+            Button("Pair") {
+                guard let url = URL(string: typed.trimmingCharacters(in: .whitespaces)),
+                      session.pair(with: url) else { failed = true; return }
+                failed = false
+            }
+            .buttonStyle(.borderedProminent)
+
+            if failed {
+                Text("That link did not contain a token.")
+                    .font(.footnote)
+                    .foregroundStyle(Color(red: 1, green: 0.231, blue: 0.306))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(red: 0.012, green: 0.027, blue: 0.051))
+    }
+}
