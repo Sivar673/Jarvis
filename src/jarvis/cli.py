@@ -63,6 +63,12 @@ def main(argv: list[str] | None = None) -> int:
                           "for why that is not a permission control.")
     web.add_argument("--port", type=int, default=8765)
 
+    setupp = sub.add_parser(
+        "setup", help="what is ready, what is not, and what to do about it")
+    setupp.add_argument("--quick", action="store_true",
+                        help="skip the microphone and calendar probes, which "
+                             "can wait on a permission dialog")
+
     briefp = sub.add_parser(
         "brief", help="what today looks like: calendar, reminders, coursework")
     briefp.add_argument("--days", type=int, default=1,
@@ -190,6 +196,17 @@ def main(argv: list[str] | None = None) -> int:
             print(action.describe())
             print()
         return 0
+
+    if args.cmd == "setup":
+        from jarvis.settings import Settings
+        from jarvis.setup import render, run_all
+
+        checks = run_all(Settings.load(), root=cfg.audit_path.parent,
+                         quick=args.quick)
+        print(render(checks))
+        # Exit non-zero when something required is missing, so this can be
+        # the last line of an install script.
+        return 0 if all(c.status != "missing" for c in checks) else 1
 
     if args.cmd == "brief":
         from jarvis.brief import gather, render

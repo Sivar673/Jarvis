@@ -218,14 +218,39 @@ actor JarvisClient {
         return []
     }
 
-    func reachable() async -> Bool {
+    /// Is the Mac answering?
+    ///
+    /// The timeout is a parameter because the two callers ask different
+    /// questions. The phone asks "is my Mac up" and can wait. The watch
+    /// asks "is my Mac on *this* network, or must I wake the phone and go
+    /// the long way" — which a LAN settles in well under a second, and
+    /// where waiting five seconds to learn the answer is no would cost
+    /// more than the detour.
+    func reachable(timeout: TimeInterval = 5) async -> Bool {
         var request = URLRequest(
             url: pairing.baseURL.appendingPathComponent("api/status"))
         request.setValue("Bearer \(pairing.token)",
                          forHTTPHeaderField: "Authorization")
-        request.timeoutInterval = 5
+        request.timeoutInterval = timeout
         guard let (_, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse else { return false }
         return http.statusCode < 400
+    }
+
+    /// Stop everything, now.
+    ///
+    /// On the client rather than on one platform's session object: every
+    /// surface needs it, and the kill switch is the last thing that should
+    /// depend on which device you happen to be holding.
+    func halt() async throws {
+        var request = URLRequest(
+            url: pairing.baseURL.appendingPathComponent("api/killswitch"))
+        request.httpMethod = "POST"
+        request.setValue("Bearer \(pairing.token)",
+                         forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("{\"engaged\": true}".utf8)
+        request.timeoutInterval = 10
+        _ = try await session.data(for: request)
     }
 }

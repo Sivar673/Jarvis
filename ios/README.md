@@ -66,3 +66,36 @@ The app also accepts `jarvis://pair?url=…&token=…`.
 Away from your own network, put the Mac behind Tailscale rather than
 forwarding a port. The token is a shared secret, not a device identity:
 whoever holds the link has the access you do.
+
+## The Watch
+
+`JarvisWatch` is a watchOS app in the same project. `xcodegen` builds both;
+the watch app installs with the phone app.
+
+Ask it something and it answers. It does **not** approve anything — a
+confirm-tier action arriving on a two-inch screen, usually glanced at while
+walking, about sending mail or running a shell command, is exactly the
+decision the broker is built to make deliberate. The watch says where the
+approval is waiting and stops.
+
+### Two paths to the Mac, and why
+
+| Path | When it is used | Why it exists |
+|---|---|---|
+| Direct HTTP | Watch and Mac on the same network | One hop. A LAN settles it in well under a second. |
+| Relay via iPhone | Everywhere else | **Tailscale has no watchOS app.** A watch away from home Wi-Fi cannot reach a tailnet address at all, so the phone — which does have Tailscale — makes the request and passes the answer back. |
+
+Direct is tried first with a 2.5-second deadline, because waiting five
+seconds to learn the answer is no costs more than the detour itself.
+
+You never pair the watch. The phone pushes the URL and token over
+WatchConnectivity when you pair it, and pushes an empty one when you
+unpair — so disconnecting the phone disconnects the wrist too.
+
+### Status
+
+| Asked for | State |
+|---|---|
+| Watch app | Written, type-checks against watchOS 11.5. Not run — no watchOS simulator runtime installed. |
+| Dictation | watchOS supplies it: the text field offers dictation, scribble and the keyboard without app code. |
+| Complication | Not built. |

@@ -9,6 +9,7 @@ options:
   bundleIdPrefix: com.jarvis
   deploymentTarget:
     iOS: "17.0"
+    watchOS: "10.0"
   createIntermediateGroups: true
 
 targets:
@@ -17,6 +18,8 @@ targets:
     platform: iOS
     sources:
       - path: Jarvis
+    dependencies:
+      - target: JarvisWatch
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.jarvis.companion
@@ -50,5 +53,37 @@ targets:
         # Mac serves http because it has no certificate for a LAN address;
         # the exception is scoped to local networking rather than opened
         # globally with NSAllowsArbitraryLoads.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+
+  # The watch app. Two shared files rather than a framework: ArcCoreView is
+  # SwiftUI only and JarvisClient is Foundation only, so both compile for
+  # watchOS unchanged, and a framework target to hold two files would be
+  # more build configuration than code.
+  JarvisWatch:
+    type: application.watchapp
+    platform: watchOS
+    sources:
+      - path: JarvisWatch
+      - path: Jarvis/ArcCoreView.swift
+      - path: Jarvis/JarvisClient.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.jarvis.companion.watchkitapp
+        MARKETING_VERSION: "0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        INFOPLIST_FILE: JarvisWatch/Info.plist
+        TARGETED_DEVICE_FAMILY: "4"
+        ENABLE_USER_SCRIPT_SANDBOXING: YES
+    info:
+      path: JarvisWatch/Info.plist
+      properties:
+        CFBundleDisplayName: Jarvis
+        WKApplication: true
+        WKCompanionAppBundleIdentifier: com.jarvis.companion
+        NSLocalNetworkUsageDescription:
+          Jarvis talks to your own Mac on your network when it can reach it,
+          and asks your iPhone to relay when it cannot.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true

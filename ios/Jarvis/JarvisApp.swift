@@ -15,6 +15,14 @@ struct JarvisApp: App {
                 // `jarvis://pair?url=…&token=…` — tapping the link the Mac
                 // prints is the whole of setup.
                 .onOpenURL { url in _ = session.pair(with: url) }
+                // Start the watch link. A relay nobody starts is the same
+                // dead code as a router nobody calls.
+                .task {
+                    PhoneRelay.shared.start()
+                    if let pairing = session.pairing {
+                        PhoneRelay.shared.sharePairing(pairing)
+                    }
+                }
         }
     }
 }

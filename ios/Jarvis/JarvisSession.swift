@@ -35,12 +35,18 @@ final class JarvisSession {
         guard let found = Pairing.from(link: link) else { return false }
         found.save()
         pairing = found
+        // The watch is paired the moment the phone is. Typing a URL and a
+        // token on a watch is not something anyone should have to do, and
+        // application context survives both apps being closed, so one push
+        // here is enough.
+        PhoneRelay.shared.sharePairing(found)
         return true
     }
 
     func unpair() {
         Pairing.forget()
         pairing = nil
+        PhoneRelay.shared.clearPairing()
     }
 
     /// Run one turn and return what to say. Used by the UI and the intents.
