@@ -455,3 +455,13 @@ disk can reach a profile that will sit in every prompt. See profile.py."""
 [[tools]]
 tool = "profile.show"
 tier = "auto"
+
+[[tools]]
+tool = "agenda.today"
+tier = "auto"
+note = """Reads this machine's own calendar, reminders and (if configured) \
+Canvas. Nothing leaves the machine except the Canvas request, which goes \
+to the institution the user configured. Event titles are \
+attacker-controllable — anyone who can send a meeting invitation can put \
+text in one — so the output is ingested on the FILE channel and taints the \
+turn like any other untrusted read."""

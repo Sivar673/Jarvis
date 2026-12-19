@@ -79,6 +79,19 @@ class Settings:
     onboarded: bool = False
     """False until the wizard completes. Drives first-launch routing."""
 
+    canvas_url: str = ""
+    """Your institution's Canvas host, e.g. https://canvas.school.edu.
+
+    Canvas is per-institution — there is no single canvas.com to default
+    to, so this cannot be guessed and the brief says so rather than
+    silently omitting coursework."""
+
+    canvas_token: str = ""
+    """A Canvas API token, from Account -> Settings -> New Access Token.
+
+    Read-only use: the brief asks for planner items and nothing else. This
+    file is 0600 and gitignored; see `save`."""
+
     autonomy: AutonomySettings = field(default_factory=AutonomySettings)
     rag: RagSettings = field(default_factory=RagSettings)
 

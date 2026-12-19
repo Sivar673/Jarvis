@@ -63,6 +63,17 @@ def main(argv: list[str] | None = None) -> int:
                           "for why that is not a permission control.")
     web.add_argument("--port", type=int, default=8765)
 
+    briefp = sub.add_parser(
+        "brief", help="what today looks like: calendar, reminders, coursework")
+    briefp.add_argument("--days", type=int, default=1,
+                        help="how far ahead to look (default 1)")
+    briefp.add_argument("--canvas", metavar="URL",
+                        help="set your Canvas host, e.g. "
+                             "https://canvas.school.edu")
+    briefp.add_argument("--canvas-token", metavar="TOKEN",
+                        help="set your Canvas API token (Canvas -> Account "
+                             "-> Settings -> New Access Token)")
+
     overlay = sub.add_parser(
         "overlay", help="run the broker service and the desktop overlay")
     overlay.add_argument("--no-ui", action="store_true",
@@ -178,6 +189,22 @@ def main(argv: list[str] | None = None) -> int:
         for action in pending:
             print(action.describe())
             print()
+        return 0
+
+    if args.cmd == "brief":
+        from jarvis.brief import gather, render
+        from jarvis.settings import Settings
+
+        settings = Settings.load()
+        if args.canvas or args.canvas_token:
+            if args.canvas:
+                settings.canvas_url = args.canvas.rstrip("/")
+            if args.canvas_token:
+                settings.canvas_token = args.canvas_token
+            settings.save()
+            print("saved to settings.json (0600, gitignored)\n")
+
+        print(render(gather(settings, days=args.days)))
         return 0
 
     if args.cmd == "overlay":

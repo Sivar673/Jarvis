@@ -48,6 +48,7 @@ from jarvis.servers import fs as fs_server
 from jarvis.servers import browse as browse_server
 from jarvis.servers import control as control_server
 from jarvis.servers import fsx as fsx_server
+from jarvis.servers import agenda as agenda_server
 from jarvis.servers import introspect as introspect_server
 from jarvis.servers import osctl as osctl_server
 from jarvis.servers import perceive as perceive_server
@@ -113,6 +114,7 @@ class JarvisApp:
                         fsx_server.build(self.broker),
                         osctl_server.build(self.broker),
                         introspect_server.build(self.broker),
+                        agenda_server.build(self.broker, settings),
                         perceive_server.build(self.broker),
                         control_server.build(self.broker),
                         browse_server.build(self.broker),
