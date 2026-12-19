@@ -63,6 +63,17 @@ def main(argv: list[str] | None = None) -> int:
                           "for why that is not a permission control.")
     web.add_argument("--port", type=int, default=8765)
 
+    voice = sub.add_parser("voice", help="talk to Jarvis out loud")
+    voice.add_argument("--wake", action="append", metavar="WORD",
+                       help="wake word, repeatable. Default: hey_jarvis")
+    voice.add_argument("--stt-model", default="base.en",
+                       help="faster-whisper model for the final transcript. "
+                            "Partials always use tiny.en for latency.")
+    voice.add_argument("--device", type=int, default=None,
+                       help="input device index; see --list-devices")
+    voice.add_argument("--list-devices", action="store_true",
+                       help="list audio devices and exit")
+
     args = parser.parse_args(argv)
 
     try:
@@ -151,6 +162,14 @@ def main(argv: list[str] | None = None) -> int:
             print(action.describe())
             print()
         return 0
+
+    if args.cmd == "voice":
+        from jarvis.settings import Settings
+        from jarvis.voice.session import run_voice
+
+        return run_voice(cfg, Settings.load(), wake_words=args.wake,
+                         stt_model=args.stt_model, device=args.device,
+                         list_devices=args.list_devices)
 
     if args.cmd == "web":
         from jarvis.settings import Settings

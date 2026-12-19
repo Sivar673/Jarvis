@@ -82,7 +82,13 @@ class OpenWakeWord:
         self.threshold = threshold
         self._rearm_s = rearm_ms / 1000.0
         self._model = Model(
-            wakeword_models=models or ["hey_jarvis"], inference_framework="onnx"
+            # A copy: openWakeWord rewrites this list in place, swapping the
+            # names for resolved .onnx paths. A caller that kept a reference
+            # to what it passed finds its wake words turned into file paths,
+            # which is how `jarvis voice` came to print "say
+            # /…/hey jarvis v0.1.onnx to start".
+            wakeword_models=list(models or ["hey_jarvis"]),
+            inference_framework="onnx"
         )
         self._buffer: list = []
         self._buffered = 0
