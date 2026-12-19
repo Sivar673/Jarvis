@@ -29,12 +29,39 @@ struct JarvisApp: App {
 
 struct RootView: View {
     @Environment(JarvisSession.self) private var session
+    @State private var showingSetup = false
 
     var body: some View {
-        if session.isPaired {
-            ConversationView()
-        } else {
-            PairingView()
+        Group {
+            if session.isPaired {
+                ConversationView()
+                    .overlay(alignment: .topTrailing) {
+                        Button { showingSetup = true } label: {
+                            Image(systemName: "checklist")
+                                .font(.title3)
+                                .foregroundStyle(.white.opacity(0.55))
+                                .padding(14)
+                        }
+                        .accessibilityLabel("Setup")
+                    }
+            } else {
+                PairingView()
+            }
+        }
+        .sheet(isPresented: $showingSetup) {
+            NavigationStack {
+                SetupGuideView()
+                    .navigationTitle("Jarvis")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { showingSetup = false }
+                        }
+                    }
+            }
+            // Fresh every time it opens: "is the Mac answering" is only
+            // worth showing if it was asked just now.
+            .task { await session.refreshSetupState() }
         }
     }
 }

@@ -99,3 +99,16 @@ unpair — so disconnecting the phone disconnects the wrist too.
 | Watch app | Written, type-checks against watchOS 11.5. Not run — no watchOS simulator runtime installed. |
 | Dictation | watchOS supplies it: the text field offers dictation, scribble and the keyboard without app code. |
 | Complication | Not built. |
+
+## Setup guide
+
+Tap the checklist icon on the conversation screen. Eight rows, and each one
+says honestly whether it is *checked* or *remembered*:
+
+- **Checked** rows probe live state — paired, Mac answering, microphone
+  granted, watch app installed.
+- **Remembered** rows are ticked by you. iOS deliberately exposes no way
+  for an app to ask whether a Vocal Shortcut exists, whether the Action
+  button is bound, or whether a Back Tap is set.
+
+A tick that means nothing is worse than no tick, because you stop looking.

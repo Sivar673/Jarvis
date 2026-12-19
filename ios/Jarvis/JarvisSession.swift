@@ -31,6 +31,35 @@ final class JarvisSession {
 
     var isPaired: Bool { pairing != nil }
 
+    // -- what the setup guide can actually check --------------------------
+
+    /// Is the Mac answering right now?
+    ///
+    /// Refreshed by `refreshSetupState()` rather than computed, because a
+    /// SwiftUI body must not start a network request: it is re-evaluated
+    /// whenever anything observable changes, which would mean a request
+    /// per redraw.
+    private(set) var macReachable = false
+
+    /// Has the user granted the microphone?
+    ///
+    /// Read from AVAudioApplication rather than remembered, so revoking it
+    /// in Settings shows up here. It does not prompt.
+    var microphoneAllowed: Bool {
+        AVAudioApplication.shared.recordPermission == .granted
+    }
+
+    /// Is the watch app installed?
+    var watchInstalled: Bool { PhoneRelay.shared.watchAppInstalled }
+
+    func refreshSetupState() async {
+        guard let pairing else {
+            macReachable = false
+            return
+        }
+        macReachable = await JarvisClient(pairing: pairing).reachable()
+    }
+
     func pair(with link: URL) -> Bool {
         guard let found = Pairing.from(link: link) else { return false }
         found.save()

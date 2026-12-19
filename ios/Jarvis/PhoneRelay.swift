@@ -18,6 +18,15 @@ final class PhoneRelay: NSObject {
 
     private var link: WCSession?
 
+    /// Is there a watch with the app on it?
+    ///
+    /// Both halves matter: a paired watch without the app installed is the
+    /// state the setup guide must distinguish from having no watch at all.
+    var watchAppInstalled: Bool {
+        guard let link else { return false }
+        return link.isPaired && link.isWatchAppInstalled
+    }
+
     func start() {
         guard WCSession.isSupported() else { return }
         let session = WCSession.default

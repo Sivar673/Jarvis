@@ -131,3 +131,50 @@ def test_the_watch_sources_type_check():
          "-target", "arm64-apple-watchos10.0-simulator", *sources],
         capture_output=True, text=True, shell=False, timeout=300)
     assert done.returncode == 0, done.stderr[-2000:]
+
+
+# -- the in-app setup guide ------------------------------------------------
+
+def test_the_setup_guide_is_actually_presented():
+    """Third time this session that writing a view is not showing it.
+
+    The router was never called, the relay was never started. A guide
+    nobody can open is the same bug wearing a different hat.
+    """
+    app = read("Jarvis/JarvisApp.swift")
+    assert "SetupGuideView()" in app
+    assert "showingSetup" in app
+
+
+def test_the_guide_admits_what_it_cannot_check():
+    """iOS exposes no way to ask whether a Vocal Shortcut exists, whether
+    the Action button is bound, or whether a Back Tap is set.
+
+    Claiming to know would be worse than admitting it: a tick that means
+    nothing is worse than no tick, because the user stops looking.
+    """
+    guide = read("Jarvis/SetupGuide.swift")
+    assert "not checked — tick when done" in guide
+    assert "iOS does not let" in guide
+
+    # The three unknowable ones must carry done: nil, not a guess.
+    for unknowable in ("vocal", "action", "backtap"):
+        block = guide.split(f'id: "{unknowable}"')[1].split("SetupStep(")[0]
+        assert "done: nil" in block, f"{unknowable} claims to know"
+
+
+def test_the_checkable_rows_probe_something_real():
+    """A row marked `checked` must read live state, not a remembered tick."""
+    session = read("Jarvis/JarvisSession.swift")
+    assert "AVAudioApplication.shared.recordPermission" in session, \
+        "microphone state is remembered rather than read"
+    assert "func refreshSetupState()" in session
+    assert "isWatchAppInstalled" in read("Jarvis/PhoneRelay.swift")
+
+
+def test_reachability_is_not_computed_in_a_swiftui_body():
+    """A body is re-evaluated whenever anything observable changes. A
+    network request there is a request per redraw."""
+    session = read("Jarvis/JarvisSession.swift")
+    assert "private(set) var macReachable = false" in session, \
+        "macReachable looks computed; it must be refreshed deliberately"
