@@ -61,7 +61,14 @@ targets:
   # watchOS unchanged, and a framework target to hold two files would be
   # more build configuration than code.
   JarvisWatch:
-    type: application.watchapp
+    # `application`, not `application.watchapp`. The latter is the legacy
+    # WatchKit product type — a stub app plus a separate extension, from
+    # watchOS 1/2 — and it does not exist in the watchsimulator domain at
+    # all: the build fails with "unable to resolve product type". A modern
+    # single-target watch app (WKApplication: true, below) is an ordinary
+    # application that happens to be built for watchOS. Only building it
+    # finds this; a Swift type-check never resolves product types.
+    type: application
     platform: watchOS
     sources:
       - path: JarvisWatch

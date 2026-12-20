@@ -116,7 +116,7 @@ def test_the_microphone_probe_is_bounded(monkeypatch):
 def test_a_dead_server_is_reported_rather_than_raising(monkeypatch):
     check = check_server(port=1)          # nothing listens on port 1
     assert check.status == MISSING
-    assert check.fix == "jarvis serve"
+    assert check.fix == "jarvis web --host 0.0.0.0"
 
 
 def test_quick_mode_skips_the_two_probes_that_wait_on_a_human():
@@ -153,3 +153,58 @@ def test_the_command_exists_and_runs():
         capture_output=True, text=True, timeout=120, shell=False)
     assert "Jarvis setup" in done.stdout
     assert done.returncode in (0, 1), done.stderr[-500:]
+
+
+def test_every_fix_that_names_a_jarvis_command_names_a_real_one():
+    """Catches a fix that names a command the CLI does not have.
+
+    It does NOT catch a fix that names the wrong *real* command — the
+    `jarvis serve` bug this file also guards against was a real subcommand,
+    just the stdio MCP server rather than the web app whose port the check
+    probes. Only the per-check assertions above pin that down, because only
+    they know which command is supposed to satisfy which probe.
+
+    What this does catch is the easy half: a renamed or invented
+    subcommand. `jarvis setup` is the one screen someone reads when
+    nothing works, so a fix on it that cannot even be typed is the worst
+    possible time to be wrong.
+    """
+    import argparse
+    from jarvis import cli
+
+    real: set[str] = set()
+    recorder = argparse.ArgumentParser()
+    sub = recorder.add_subparsers()
+    seen = []
+
+    original = argparse._SubParsersAction.add_parser
+
+    def spy(self, name, **kwargs):
+        seen.append(name)
+        return original(self, name, **kwargs)
+
+    argparse._SubParsersAction.add_parser = spy
+    try:
+        try:
+            cli.main(["--help"])
+        except SystemExit:
+            pass
+    finally:
+        argparse._SubParsersAction.add_parser = original
+    real = set(seen)
+
+    assert "web" in real and "setup" in real, f"parser not captured: {real}"
+
+    checks = [check_server(port=1)]
+    for check in run_all(FakeSettings(), quick=True):
+        checks.append(check)
+
+    for check in checks:
+        fix = (check.fix or "").strip()
+        if not fix.startswith("jarvis "):
+            continue
+        word = fix.split()[1]
+        assert word in real, (
+            f"{check.name} tells the user to run `{fix}`, but "
+            f"`jarvis {word}` is not a real subcommand. Real ones: "
+            f"{sorted(real)}")

@@ -45,7 +45,7 @@ struct SetupGuideView: View {
                 title: "Your Mac is answering",
                 detail: "Jarvis is only ever talking to your own machine. "
                       + "If this is off, check your Mac is awake and "
-                      + "`jarvis serve` is running.",
+                      + "`jarvis web` is running.",
                 checked: true,
                 done: session.macReachable),
             SetupStep(

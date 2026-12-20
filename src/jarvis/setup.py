@@ -179,8 +179,13 @@ def check_server(port: int = 8765) -> Check:
             response.read()
         return Check("Server", READY, f"answering on {port}")
     except (urllib.error.URLError, OSError):
+        # `jarvis web`, not `jarvis serve`. This check probes /api/status,
+        # a port only the web app ever opens; `serve` is the stdio MCP
+        # server and would never satisfy it. --host 0.0.0.0 because the
+        # person reading this fix is usually trying to reach it from a
+        # phone, and the default localhost bind refuses that silently.
         return Check("Server", MISSING, f"nothing on port {port}",
-                     "jarvis serve")
+                     "jarvis web --host 0.0.0.0")
 
 
 # -- the apps --------------------------------------------------------------
