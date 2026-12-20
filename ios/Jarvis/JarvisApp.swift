@@ -136,6 +136,14 @@ struct PairingView: View {
                 failed = false
             }
             .buttonStyle(.borderedProminent)
+            // Arc cyan, the same value ArcCoreView uses for its idle core
+            // and the crimson below uses for failure. Left to itself
+            // `.borderedProminent` renders iOS system blue, which was the
+            // only element on the screen not following the palette.
+            // Near-white text on a colour this light fails contrast, so the
+            // label goes dark rather than inheriting white.
+            .tint(Color(red: 0.220, green: 0.878, blue: 1.0))
+            .foregroundStyle(Color(red: 0.012, green: 0.027, blue: 0.051))
 
             if failed {
                 Text("That link did not contain a token.")
