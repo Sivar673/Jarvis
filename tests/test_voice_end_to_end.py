@@ -191,3 +191,66 @@ def test_jarvis_does_not_answer_its_own_voice():
     _utterance(pipeline, start=400)
     assert _wait_for(pipeline, 2), "the window did not resume after playback"
     assert pipeline.results[1].trigger == "follow_up"
+
+
+def test_jarvis_does_not_read_its_own_tool_calls_out_loud():
+    """A voice turn streams into the TTS before the final reply exists.
+
+    `strip_tool_debris` cleans the reply, which is why the web UI looks
+    fine, but nothing filtered the stream — so a spoken turn that called a
+    tool recited its own JSON: "tool name fs dot search args root slash
+    Users". The filter has to be incremental, because "<to" and "ol>" turn
+    up in separate chunks.
+    """
+    from jarvis.voice.responder import SpokenStream
+
+    def spoken(parts):
+        s = SpokenStream()
+        return "".join(s.feed(p) for p in parts) + s.flush()
+
+    # Split anywhere, including through the tag itself.
+    assert spoken(["Let me check. <to", 'ol>{"name": "fs.read"}</to',
+                   "ol> It is 7421."]) == "Let me check.  It is 7421."
+    assert spoken(['<tool>{"name": "x"}</tool>Done.']) == "Done."
+    assert spoken(["a", "<", "t", "o", "o", "l", ">", "x", "<", "/tool>", "b"]) == "ab"
+
+    # An unclosed call is debris, not speech. The model does this.
+    assert spoken(['Checking <tool>{"name": "fs']) == "Checking "
+
+    # Ordinary text, including angle brackets that are not a tag, survives.
+    assert spoken(["The capital is Paris."]) == "The capital is Paris."
+    assert spoken(["5 < 7 and 9 > 3"]) == "5 < 7 and 9 > 3"
+    assert spoken(["one ", "two ", "three"]) == "one two three"
+
+    # Two calls in one turn.
+    assert spoken(["<tool>{}</tool>mid<tool>{}</tool>end"]) == "midend"
+
+
+def test_the_responder_itself_filters_what_it_yields():
+    """Testing SpokenStream alone passed while the wiring was reverted.
+
+    The same gap as testing a fallback line without testing the call site:
+    the filter can be perfect and still never be reached. This drives the
+    real AgentResponder and listens to what comes out of it.
+    """
+    from jarvis.voice.responder import AgentResponder
+
+    class Agent:
+        """Streams the way a real tool-calling turn does, in pieces."""
+
+        def respond(self, text, turn, *, on_chunk=None, on_step=None,
+                    task=None):
+            for piece in ("Checking that. <to", 'ol>{"name": "fs.read", ',
+                          '"args": {}}</to', "ol> The answer is 7421."):
+                if on_chunk:
+                    on_chunk(piece)
+            return type("R", (), {"reply": "The answer is 7421."})()
+
+    responder = AgentResponder(Agent(), lambda: object())
+    import threading
+    said = "".join(responder.respond(
+        type("T", (), {"text": "what is the code"})(), threading.Event()))
+
+    assert "<tool>" not in said and "fs.read" not in said, (
+        f"the speaker was handed tool syntax: {said!r}")
+    assert "7421" in said, f"the answer was lost: {said!r}"

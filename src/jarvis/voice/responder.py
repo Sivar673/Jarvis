@@ -53,6 +53,82 @@ __all__ = ["AgentResponder"]
 _DONE = object()
 
 
+class SpokenStream:
+    """Keeps tool syntax out of the loudspeaker.
+
+    `strip_tool_debris` cleans the *final* reply, but a voice turn does not
+    wait for the final reply — it streams chunks straight into the TTS so the
+    first sentence is audible before the last token exists. Nothing filtered
+    that stream, so a turn that called a tool read its own JSON out loud:
+    "tool name fs dot search args root slash Users..."
+
+    The filtering has to be incremental, because a chunk boundary can fall
+    anywhere: "<to" and "ol>" arrive as separate chunks often enough that a
+    plain `replace` on each chunk sees neither. So a tail that could still
+    become an opening tag is held back until the next chunk settles it.
+    """
+
+    OPEN = "<tool>"
+    CLOSE = "</tool>"
+
+    def __init__(self):
+        self._held = ""
+        self._suppressing = False
+
+    def feed(self, text: str) -> str:
+        """The speakable part of `text`, given everything fed before it."""
+        self._held += text
+        out = []
+        while self._held:
+            if self._suppressing:
+                end = self._held.find(self.CLOSE)
+                if end < 0:
+                    # Still inside a call. Keep only enough to recognise a
+                    # closing tag split across the boundary.
+                    self._held = self._held[-(len(self.CLOSE) - 1):]
+                    break
+                self._held = self._held[end + len(self.CLOSE):]
+                self._suppressing = False
+                continue
+
+            start = self._held.find(self.OPEN)
+            if start >= 0:
+                out.append(self._held[:start])
+                self._held = self._held[start + len(self.OPEN):]
+                self._suppressing = True
+                continue
+
+            # No tag in hand. Emit everything except a tail that could still
+            # grow into one.
+            keep = 0
+            for n in range(min(len(self.OPEN) - 1, len(self._held)), 0, -1):
+                if self.OPEN.startswith(self._held[-n:]):
+                    keep = n
+                    break
+            if keep:
+                out.append(self._held[:-keep])
+                self._held = self._held[-keep:]
+            else:
+                out.append(self._held)
+                self._held = ""
+            break
+        return "".join(out)
+
+    def flush(self) -> str:
+        """Whatever is left that is safe to say.
+
+        A held tail is only held because it might have become a tag. At the
+        end of a turn it did not, so it is ordinary text — unless we are
+        mid-call, in which case the model never closed the tag and the
+        remainder is debris.
+        """
+        if self._suppressing:
+            self._held = ""
+            return ""
+        tail, self._held = self._held, ""
+        return tail
+
+
 class AgentResponder:
     """Adapts `Agent` to the pipeline's `Responder` protocol.
 
@@ -77,13 +153,21 @@ class AgentResponder:
         chunks: queue.Queue = queue.Queue()
         self.last_turn = None
 
+        spoken = SpokenStream()
+
         def work() -> None:
             try:
                 from jarvis.llm.router import Task
 
+                def say(chunk: str) -> None:
+                    """Only the part a speaker should actually utter."""
+                    audible = spoken.feed(chunk)
+                    if audible:
+                        chunks.put(audible)
+
                 result = self._agent.respond(
                     text, turn,
-                    on_chunk=chunks.put,
+                    on_chunk=say,
                     on_step=self._on_step,
                     # A spoken turn is latency-bound: the user is standing
                     # there waiting for sound. The router sends it to the
@@ -97,6 +181,9 @@ class AgentResponder:
                 # stopped listening without saying so.
                 chunks.put(f"Something went wrong: {exc}")
             finally:
+                tail = spoken.flush()
+                if tail:
+                    chunks.put(tail)
                 chunks.put(_DONE)
 
         worker = threading.Thread(target=work, name="jarvis-voice-responder",
