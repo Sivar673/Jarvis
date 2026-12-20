@@ -56,6 +56,32 @@ MIN_CHUNK_CHARS = 12
 engine round-trip to say one word, and the prosody is worse than including
 it with what follows."""
 
+SENTENCE_GAP_MS = 230
+"""Silence inserted between sentences, because chunking removes it.
+
+Measured, on Jamie (en-GB, premium): one utterance of three sentences runs
+8007ms, the same three synthesized separately total 7542ms. Each chunk ends
+with only ~20ms of trailing silence, so the 465ms the engine would have spent
+pausing at the two sentence boundaries is simply gone, and the sentences run
+together like someone who never draws breath. That is most of what "it sounds
+a bit off" means on an otherwise good voice.
+
+It cannot be recovered by synthesizing more at once — the whole latency
+argument in the module docstring depends on emitting a sentence as soon as it
+is complete. So the pause is put back explicitly.
+"""
+
+
+def _ends_a_sentence(text: str) -> bool:
+    """Whether a gap belongs after this chunk.
+
+    Only real sentence endings get one. `_split_once` also breaks mid-sentence
+    when a chunk reaches MAX_CHUNK_CHARS, and pausing there would insert a
+    breath in the middle of a clause — worse than the run-together delivery
+    this is fixing.
+    """
+    return text.rstrip()[-1:] in (".", "!", "?")
+
 
 @dataclass(frozen=True)
 class AudioChunk:
@@ -275,6 +301,19 @@ class AVSpeechSynthesizer:
         return np.concatenate(collected).astype(np.float32)
 
 
+def _with_leading_gap(samples):
+    """Prepend SENTENCE_GAP_MS of silence. Returns `samples` unchanged if it
+    is not an array this can prepend to, so test doubles stay usable."""
+    import numpy as np
+
+    try:
+        gap = np.zeros(int(TTS_SAMPLE_RATE * SENTENCE_GAP_MS / 1000),
+                       dtype=np.float32)
+        return np.concatenate([gap, np.asarray(samples, dtype=np.float32)])
+    except (TypeError, ValueError):
+        return samples
+
+
 def _pcm(buffer, frames: int):
     """Extract float32 mono from an AVAudioPCMBuffer."""
     import numpy as np
@@ -331,6 +370,7 @@ class StreamingTTS:
 
         def worker() -> None:
             index = 0
+            gap_due = False
             try:
                 for sentence in sentences(tokens):
                     if cancel.is_set():
@@ -338,6 +378,9 @@ class StreamingTTS:
                     samples = self._synth.synthesize(sentence)
                     if cancel.is_set():
                         break
+                    if gap_due:
+                        samples = _with_leading_gap(samples)
+                    gap_due = _ends_a_sentence(sentence)
                     out.put(AudioChunk(samples=samples, text=sentence, index=index))
                     index += 1
             except Exception as exc:  # surfaced to the consumer, not swallowed
