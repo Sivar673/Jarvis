@@ -97,7 +97,8 @@ def _microphone_opens(device: int | None, timeout: float = 6.0) -> bool:
 
 def run_voice(cfg, settings, *, wake_words: list[str] | None = None,
               stt_model: str = "base.en", list_devices: bool = False,
-              device: int | None = None) -> int:
+              device: int | None = None,
+              wake_threshold: float | None = None) -> int:
     """Run a spoken conversation until Ctrl-C."""
     try:
         from jarvis.voice.audio import MicrophoneSource
@@ -108,7 +109,7 @@ def run_voice(cfg, settings, *, wake_words: list[str] | None = None,
         from jarvis.voice.tts import (TTS_SAMPLE_RATE, AVSpeechSynthesizer,
                                       StreamingTTS)
         from jarvis.voice.vad import SileroVAD
-        from jarvis.voice.wake import OpenWakeWord
+        from jarvis.voice.wake import DEFAULT_THRESHOLD, OpenWakeWord
     except ImportError as exc:
         print(_MISSING.format(error=exc), file=sys.stderr)
         return 3
@@ -138,7 +139,15 @@ def run_voice(cfg, settings, *, wake_words: list[str] | None = None,
     print(f"loading models (wake={', '.join(words)}, stt={stt_model}) …",
           file=sys.stderr)
     started = time.monotonic()
-    wake = OpenWakeWord(words)
+    threshold = (wake_threshold
+                 or getattr(settings, "wake_threshold", 0.0)
+                 or DEFAULT_THRESHOLD)
+    wake = OpenWakeWord(
+        words, threshold=threshold,
+        report=lambda line: print(f"  {line}", file=sys.stderr))
+    if threshold != DEFAULT_THRESHOLD:
+        print(f"wake threshold {threshold:.2f} "
+              f"(default {DEFAULT_THRESHOLD:.2f})", file=sys.stderr)
     vad = SileroVAD()
     barge_vad = SileroVAD()
     stt = FasterWhisper("tiny.en", stt_model)
@@ -206,4 +215,16 @@ def run_voice(cfg, settings, *, wake_words: list[str] | None = None,
             synth.pump(0.1)
     except KeyboardInterrupt:
         print("\nstopping.", file=sys.stderr)
+    finally:
+        # The number needed to fix an under-triggering session, printed
+        # where someone will actually see it.
+        if wake.peak and wake.peak < wake.threshold:
+            print(f"wake never reached the threshold: best was "
+                  f"{wake.peak:.2f}, needed {wake.threshold:.2f}. "
+                  f"Try --wake-threshold {max(0.2, wake.peak - 0.05):.2f}",
+                  file=sys.stderr)
+        elif wake.near_misses:
+            print(f"{wake.near_misses} near miss(es); best score "
+                  f"{wake.peak:.2f} against threshold {wake.threshold:.2f}",
+                  file=sys.stderr)
     return 0

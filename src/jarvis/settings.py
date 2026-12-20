@@ -139,6 +139,17 @@ class Settings:
     file is 0600 and gitignored; see `save`."""
 
     voice_name: str = ""
+
+    wake_threshold: float = 0.0
+    """Wake-word sensitivity, 0..1; 0 means use the built-in default.
+
+    Voices differ, and the shipped 0.6 sits above openWakeWord's own default
+    on the argument that a false accept costs more than a false reject. That
+    holds only while a reject costs *one* repeat — at two or three the trade
+    has inverted, and the person at the microphone is the only one who can
+    tell which side they are on. `jarvis voice` prints the scores it saw so
+    the number comes from measurement.
+    """
     """Which voice speaks. A display name ("Martha", "Rishi"), a full
     AVSpeechSynthesisVoice identifier, or a language tag ("en-GB").
 

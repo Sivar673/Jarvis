@@ -38,6 +38,15 @@ from typing import Protocol
 from jarvis.voice.audio import SAMPLE_RATE, concat
 
 
+NO_SPEECH_CEILING = 0.6
+"""Above this, treat the transcript as silence whatever it says.
+
+Real speech measured 0.013–0.095 on this machine, so this leaves a wide
+margin. Whisper does not return nothing for silence; it returns an
+invention, and the probability is the only signal that distinguishes them.
+"""
+
+
 @dataclass(frozen=True)
 class Transcript:
     text: str
@@ -52,7 +61,26 @@ class Transcript:
 
     @property
     def empty(self) -> bool:
-        return not self.text.strip()
+        """Whether this is worth treating as something the user said.
+
+        Whitespace was the only test, which let two kinds of Whisper
+        hallucination through as real turns. Whisper invents text on
+        near-silence rather than returning nothing: a run of punctuation
+        ("Hey Jarvis. . . . . . . ."), or a fluent sentence that was never
+        spoken. Both arrived as questions and both got answered.
+
+        `no_speech_prob` was already being computed on every transcript and
+        never consulted. Measured on real speech it sits at 0.01–0.10, so a
+        ceiling well above that rejects silence without touching anything
+        genuinely said.
+
+        This does not catch a confident hallucination — one scored as real
+        speech is indistinguishable from real speech here, and belongs to
+        whatever reads the text, not to this property.
+        """
+        if self.no_speech_prob >= NO_SPEECH_CEILING:
+            return True
+        return not any(c.isalnum() for c in self.text)
 
 
 class Transcriber(Protocol):

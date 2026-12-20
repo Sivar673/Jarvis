@@ -49,6 +49,15 @@ GATE_TAIL_MS = 400
 OWW_CHUNK = 1280
 """openWakeWord's expected input size. Frames are accumulated to this."""
 
+NEAR_MISS = 0.25
+"""Report scores above this that still failed to trigger.
+
+Below it the detector is hearing noise, not an attempt; above it something
+phrase-shaped was scored and only the threshold turned it down. That
+distinction is the whole diagnosis — "I have to say it three times" looks
+identical to a broken microphone until the scores are visible.
+"""
+
 REARM_MS = 1_500
 """Minimum gap between detections. Without it one utterance of the wake word
 produces a burst of detections as the score stays above threshold."""
@@ -76,10 +85,20 @@ class OpenWakeWord:
         *,
         threshold: float = DEFAULT_THRESHOLD,
         rearm_ms: int = REARM_MS,
+        report=None,
+        report_above: float = NEAR_MISS,
     ):
         from openwakeword.model import Model
 
         self.threshold = threshold
+        self.peak = 0.0
+        """Highest score seen. `jarvis voice` prints it on the way out, so
+        a session that under-triggers ends with the number needed to fix
+        it rather than an impression."""
+
+        self.near_misses = 0
+        self.report_above = report_above
+        self._report = report
         # Kept for the transcript, not for the model. The preroll in
         # pipeline.py deliberately includes audio from before the detection,
         # so the wake phrase itself lands in the transcript and has to be
@@ -150,12 +169,26 @@ class OpenWakeWord:
             if now - self._last_detection_at < self._rearm_s:
                 return None
 
+            best = max(scores.values()) if scores else 0.0
+            self.peak = max(self.peak, float(best))
             for name, score in scores.items():
                 if score >= self.threshold:
                     self._last_detection_at = now
                     self._model.reset()
+                    self.near_misses = 0
                     return Detection(model=name, score=float(score),
                                      frame_index=frame.index)
+
+            # A near miss is the one thing worth reporting: it says the
+            # phrase was heard and scored, and only the threshold rejected
+            # it. Without this the symptom ("I say it three times") is
+            # indistinguishable from a dead microphone, and the fix for
+            # those two is not the same.
+            if best >= self.report_above:
+                self.near_misses += 1
+                if self._report is not None:
+                    self._report(f"wake heard at {best:.2f}, "
+                                 f"threshold {self.threshold:.2f}")
             return None
 
 

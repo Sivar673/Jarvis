@@ -57,3 +57,34 @@ def test_a_pause_is_restored_between_sentences_but_not_inside_one():
     assert not forced[0].text.rstrip().endswith((".", "!", "?"))
     assert len(forced[1].samples) == len(Tone().synthesize(forced[1].text)), (
         "a chunk following a mid-clause break must not be padded")
+
+
+def test_silence_hallucinations_are_not_treated_as_speech():
+    """Whisper invents text for silence rather than returning nothing.
+
+    Two kinds reached the model as real questions during a live session: a
+    run of punctuation, and a fluent sentence nobody said. no_speech_prob
+    was being computed on every transcript and never consulted.
+    """
+    from jarvis.voice.stt import NO_SPEECH_CEILING, Transcript
+
+    def t(text, no_speech=0.05):
+        return Transcript(text=text, is_final=True, confidence=0.9,
+                          no_speech_prob=no_speech)
+
+    # Punctuation-only is silence whatever its score.
+    assert t(". . . . .").empty
+    assert t("...").empty
+    assert t("   ").empty
+    assert t("").empty
+
+    # A high no-speech probability overrides perfectly plausible text.
+    assert t("the capital of France is Paris", NO_SPEECH_CEILING).empty
+    assert t("anything at all", 0.95).empty
+
+    # Real speech, measured at 0.013-0.095 on this machine, is untouched.
+    for score in (0.013, 0.036, 0.056, 0.095):
+        assert not t("what is the weather", score).empty, score
+
+    # A number is content even with no letters.
+    assert not t("42", 0.05).empty

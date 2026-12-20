@@ -107,6 +107,12 @@ def main(argv: list[str] | None = None) -> int:
                        help="input device index; see --list-devices")
     voice.add_argument("--list-devices", action="store_true",
                        help="list audio devices and exit")
+    voice.add_argument("--wake-threshold", type=float, default=None,
+                       metavar="N",
+                       help="0..1; lower triggers more easily. Defaults to "
+                            "settings.wake_threshold, then 0.6. The session "
+                            "prints the scores it saw, so set this from "
+                            "those rather than by guessing.")
 
     args = parser.parse_args(argv)
 
@@ -319,7 +325,8 @@ def main(argv: list[str] | None = None) -> int:
 
         return run_voice(cfg, Settings.load(), wake_words=args.wake,
                          stt_model=args.stt_model, device=args.device,
-                         list_devices=args.list_devices)
+                         list_devices=args.list_devices,
+                         wake_threshold=args.wake_threshold)
 
     if args.cmd == "web":
         from jarvis.settings import Settings
