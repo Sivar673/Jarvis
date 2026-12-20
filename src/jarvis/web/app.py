@@ -23,6 +23,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 import json
+import sys
 import queue
 import secrets
 import threading
@@ -176,10 +177,19 @@ class JarvisApp:
                     available.add(name)
             except Exception:                                # noqa: BLE001
                 continue
+        try:
+            preferences = self.settings.routing.as_preferences()
+        except ValueError as exc:
+            # A misconfigured route must not take Jarvis down, but it must
+            # not be swallowed either: the user believes they configured
+            # something, and silence would let them keep believing it.
+            print(f"ignoring routing config: {exc}", file=sys.stderr)
+            preferences = {}
         return Router(available=frozenset(available),
                       fallback_provider=self.settings.provider,
                       fallback_model=self.settings.model,
-                      local_embed_model=self.settings.rag.embed_model)
+                      local_embed_model=self.settings.rag.embed_model,
+                      preferences=preferences)
 
     def rebuild(self) -> None:
         self.index = KnowledgeIndex(self._index_path(), embed=self._embed_fn())

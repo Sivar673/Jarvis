@@ -97,6 +97,29 @@ _OPENAI_SHAPED: dict[Task, str] = {
     Task.CLASSIFY: "llama-3.1-8b-instant",
 }
 
+# Only the one model id this repo has actually exercised. A per-task split
+# here is a one-line change once someone verifies the current pro-tier id
+# against Google AI Studio — inventing one would route real traffic at a
+# model string nobody has checked.
+_GEMINI: dict[Task, str] = {
+    Task.VOICE: "gemini-2.0-flash",
+    Task.CHAT: "gemini-2.0-flash",
+    Task.DEEP: "gemini-2.0-flash",
+    Task.CLASSIFY: "gemini-2.0-flash",
+}
+
+PROVIDERS = ("anthropic", "gemini", "groq", "openrouter", "ollama")
+"""Every provider a preference list may name. Used to reject typos at load
+rather than silently skipping an entry that never matches."""
+
+DEFAULT_PREFERENCE: tuple[str, ...] = ("anthropic", "groq", "openrouter",
+                                       "gemini", "ollama")
+"""The order this router used before preferences were configurable.
+
+Kept as the default for every task so that introducing configuration cannot
+change the behaviour of an installation that does not configure anything.
+"""
+
 
 @dataclass
 class Router:
@@ -114,31 +137,59 @@ class Router:
     fallback_model: str = "llama3.1:8b"
     local_embed_model: str = "nomic-embed-text"
     overrides: dict[Task, Route] = field(default_factory=dict)
+    preferences: dict[Task, tuple[str, ...]] = field(default_factory=dict)
+    """Provider order per task. Missing tasks use DEFAULT_PREFERENCE.
+
+    This is what lets someone who pays for several providers decide which
+    one answers what — Gemini for spoken replies because it is fast and
+    free, Anthropic for a long agentic run because it is right — instead of
+    the best available provider taking every task.
+    """
 
     def route(self, task: Task) -> Route:
         if task in self.overrides:
             return self.overrides[task]
 
         if task is Task.INDEX:
-            # No cloud branch, deliberately. See the module docstring.
+            # No cloud branch, deliberately, and not configurable either:
+            # a preference list cannot move indexing off this machine.
+            # See the module docstring.
             return Route(self.fallback_provider, self.local_embed_model,
                          why="indexing stays on this machine")
 
-        if "anthropic" in self.available:
-            model, effort, why = _ANTHROPIC[task]
-            return Route("anthropic", model, effort, why)
+        order = self.preferences.get(task) or DEFAULT_PREFERENCE
+        skipped: list[str] = []
+        for name in order:
+            # The local provider needs no key, so it is always reachable.
+            if name != self.fallback_provider and name not in self.available:
+                skipped.append(name)
+                continue
+            return self._to(name, task, skipped)
 
-        for name in ("groq", "openrouter"):
-            if name in self.available:
-                return Route(name, _OPENAI_SHAPED[task],
-                             why=f"no Anthropic key — {name} instead")
-
-        if "gemini" in self.available:
-            return Route("gemini", "gemini-2.0-flash",
-                         why="no Anthropic key — Gemini instead")
-
+        # Every named provider lacked a key and the list did not include the
+        # local one. Degrade rather than fail, and say so.
         return Route(self.fallback_provider, self.fallback_model,
-                     why="no hosted key — running locally")
+                     why=f"no key for {', '.join(order)} — running locally")
+
+    def _to(self, provider: str, task: Task, skipped: list[str]) -> Route:
+        """One provider's answer for one task, with the skipping explained.
+
+        The `why` names what was passed over, because a downgrade nobody can
+        see is how you spend an hour on a quality complaint before noticing
+        every request went to an 8B model.
+        """
+        if provider == "anthropic":
+            model, effort, why = _ANTHROPIC[task]
+        elif provider in ("groq", "openrouter"):
+            model, effort, why = _OPENAI_SHAPED[task], None, "preferred"
+        elif provider == "gemini":
+            model, effort, why = _GEMINI[task], None, "preferred"
+        else:
+            model, effort, why = self.fallback_model, None, "running locally"
+
+        if skipped:
+            why = f"no key for {', '.join(skipped)} — {provider} instead"
+        return Route(provider, model, effort, why)
 
     def explain(self) -> str:
         """Every route at once, for `jarvis status` and for arguing with."""

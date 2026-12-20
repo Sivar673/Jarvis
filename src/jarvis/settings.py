@@ -62,6 +62,52 @@ class RagSettings:
 
 
 @dataclass
+class RoutingSettings:
+    """Which provider answers which kind of task.
+
+    For someone paying for more than one provider: Gemini for spoken replies
+    because it is fast and free, Anthropic for a long agentic run because it
+    is right. Each value is a provider order, tried left to right, and the
+    first one with a usable key wins.
+
+    Empty means "use the router's default order", so an installation that
+    configures nothing behaves exactly as it did before this existed.
+
+    `index` is deliberately absent and cannot be added: embedding sweeps the
+    whole machine rather than sending a few chosen facts, so it never leaves
+    it. See llm/router.py.
+    """
+
+    voice: list[str] = field(default_factory=list)
+    chat: list[str] = field(default_factory=list)
+    deep: list[str] = field(default_factory=list)
+    classify: list[str] = field(default_factory=list)
+
+    def as_preferences(self) -> dict:
+        """The router's `preferences` mapping, skipping unset tasks.
+
+        Unknown provider names raise rather than being dropped. A typo that
+        silently falls through to the default order is the worst outcome
+        here: the user believes they configured a route, the router ignores
+        it, and nothing says so.
+        """
+        from jarvis.llm.router import PROVIDERS, Task
+
+        out = {}
+        for task in (Task.VOICE, Task.CHAT, Task.DEEP, Task.CLASSIFY):
+            names = list(getattr(self, task.value, []) or [])
+            if not names:
+                continue
+            for name in names:
+                if name not in PROVIDERS:
+                    raise ValueError(
+                        f"routing.{task.value} names unknown provider "
+                        f"{name!r}; known: {', '.join(PROVIDERS)}")
+            out[task] = tuple(names)
+        return out
+
+
+@dataclass
 class Settings:
     provider: str = "echo"
     model: str = ""
@@ -121,6 +167,7 @@ class Settings:
 
     autonomy: AutonomySettings = field(default_factory=AutonomySettings)
     rag: RagSettings = field(default_factory=RagSettings)
+    routing: RoutingSettings = field(default_factory=RoutingSettings)
 
     path: Path = field(default=DEFAULT_SETTINGS_PATH, repr=False)
 
@@ -143,10 +190,14 @@ class Settings:
         rag = RagSettings(**{
             k: v for k, v in (raw.get("rag") or {}).items()
             if k in RagSettings.__dataclass_fields__})
+        routing = RoutingSettings(**{
+            k: v for k, v in (raw.get("routing") or {}).items()
+            if k in RoutingSettings.__dataclass_fields__})
         known = {k: v for k, v in raw.items()
                  if k in Settings.__dataclass_fields__
-                 and k not in ("autonomy", "rag", "path")}
-        return Settings(**known, autonomy=autonomy, rag=rag, path=path)
+                 and k not in ("autonomy", "rag", "routing", "path")}
+        return Settings(**known, autonomy=autonomy, rag=rag, routing=routing,
+                        path=path)
 
     def save(self) -> None:
         """0600, enforced on every write. It holds API keys.

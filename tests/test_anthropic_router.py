@@ -177,15 +177,27 @@ def test_indexing_never_leaves_the_machine():
 
 
 def test_without_a_key_it_degrades_and_says_so():
+    """Asserts the property, not the prose.
+
+    This used to match the literal phrase "no hosted key", which made it a
+    test of the wording rather than of the degradation. What has to hold is
+    that the reason names what was missing and that it was not silent.
+    """
     route = Router().route(Task.DEEP)
     assert route.provider == "ollama"
-    assert "no hosted key" in route.why
+    assert route.why, "a downgrade with no stated reason is a silent one"
+    assert "key" in route.why.lower()
+    assert "anthropic" in route.why.lower(), (
+        f"the reason does not name the provider that was missing: {route.why!r}")
 
 
 def test_groq_stands_in_when_anthropic_is_absent():
     route = Router(available=frozenset({"groq"})).route(Task.CHAT)
     assert route.provider == "groq"
-    assert "no Anthropic key" in route.why
+    assert "anthropic" in route.why.lower(), (
+        f"the reason does not name what was skipped: {route.why!r}")
+    assert "groq" in route.why.lower(), (
+        f"the reason does not name what answered instead: {route.why!r}")
 
 
 def test_an_override_wins():
@@ -194,3 +206,89 @@ def test_an_override_wins():
                         "jarvis.llm.router", fromlist=["Route"]).Route(
                         "ollama", "llama3.2", why="pinned")})
     assert pinned.route(Task.VOICE).provider == "ollama"
+
+
+# -- configurable provider preference -------------------------------------
+
+def test_configuring_nothing_routes_exactly_as_before():
+    """The compatibility guarantee, asserted rather than assumed.
+
+    Introducing preferences must not move a single existing route. This
+    compares an unconfigured router against one given the old hardcoded
+    order explicitly, for every task and every combination of keys.
+    """
+    from itertools import combinations
+
+    from jarvis.llm.router import DEFAULT_PREFERENCE
+
+    explicit = {t: DEFAULT_PREFERENCE for t in Task}
+    for size in range(len(("anthropic", "groq", "openrouter", "gemini")) + 1):
+        for keys in combinations(("anthropic", "groq", "openrouter", "gemini"), size):
+            plain = Router(available=frozenset(keys))
+            configured = Router(available=frozenset(keys), preferences=explicit)
+            for task in Task:
+                assert plain.route(task) == configured.route(task), (
+                    f"{task.value} with {keys} diverged")
+
+
+def test_a_preference_sends_one_task_elsewhere_without_moving_the_others():
+    """The actual feature: Gemini for speech, Anthropic for deep work."""
+    r = Router(available=frozenset({"anthropic", "gemini"}),
+               preferences={Task.VOICE: ("gemini", "anthropic")})
+
+    assert r.route(Task.VOICE).provider == "gemini"
+    assert r.route(Task.DEEP).provider == "anthropic"
+    assert r.route(Task.CHAT).provider == "anthropic"
+
+
+def test_a_preference_still_falls_through_when_the_key_is_missing():
+    r = Router(available=frozenset({"anthropic"}),
+               preferences={Task.VOICE: ("gemini", "anthropic")})
+    route = r.route(Task.VOICE)
+    assert route.provider == "anthropic"
+    assert "gemini" in route.why.lower(), (
+        f"skipping Gemini was not explained: {route.why!r}")
+
+
+def test_a_preference_cannot_move_indexing_off_the_machine():
+    """The one route that is not configurable, for the reason in router.py."""
+    for order in (("anthropic",), ("gemini", "anthropic"), ("groq",)):
+        r = Router(available=frozenset({"anthropic", "gemini", "groq"}),
+                   preferences={Task.INDEX: order})
+        assert r.route(Task.INDEX).provider == "ollama", (
+            f"preferences {order} moved indexing to a hosted provider")
+
+
+def test_a_typo_in_a_provider_name_is_refused_not_ignored():
+    """Silently dropping it is the worst outcome: the user believes the
+    route exists, the router uses the default, and nothing says so."""
+    import pytest
+
+    from jarvis.settings import RoutingSettings
+
+    with pytest.raises(ValueError) as exc:
+        RoutingSettings(voice=["anthropik"]).as_preferences()
+    assert "anthropik" in str(exc.value)
+    assert "anthropic" in str(exc.value), "the error should list valid names"
+
+    # And a correct one still parses.
+    assert RoutingSettings(voice=["gemini", "ollama"]).as_preferences() == {
+        Task.VOICE: ("gemini", "ollama")}
+
+
+def test_local_needs_no_key_to_be_chosen_by_preference():
+    """Someone may want voice local on purpose — latency, or privacy.
+
+    Asserting only the provider is not enough: when the list is exhausted
+    the router degrades to local anyway, so a bug that treats the local
+    provider as needing a key produces the same provider by a different
+    path. The reason is what tells them apart, so it is what is asserted.
+    """
+    r = Router(available=frozenset({"anthropic"}),
+               preferences={Task.VOICE: ("ollama",)})
+    route = r.route(Task.VOICE)
+    assert route.provider == "ollama"
+    assert "no key" not in route.why.lower(), (
+        "local was degraded into rather than chosen: the local provider "
+        f"needs no key and nothing was skipped — {route.why!r}")
+    assert r.route(Task.CHAT).provider == "anthropic"
