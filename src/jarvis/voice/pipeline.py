@@ -46,7 +46,7 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Iterator, Protocol
 
 from jarvis.voice.audio import (
@@ -194,6 +194,75 @@ class TurnResult:
     the system working: those actions were never authorized and never ran."""
 
     approvals: list = field(default_factory=list)
+
+
+ACKNOWLEDGE = "Yes?"
+"""Reply to a turn that was only the wake word.
+
+Worth having rather than sending "hey jarvis" to the model: it answers in
+milliseconds instead of seconds, it costs nothing, and it is what a person
+would say. The alternative is what actually happened — the model received
+"Hey Jarvis. Hey Jarvis. Hey Jarvis." and spent fifteen seconds explaining
+that the user appeared to be addressing a virtual assistant.
+"""
+
+
+FILLER = frozenset({
+    "all", "right", "alright", "ok", "okay", "um", "uh", "er", "so", "well",
+    "and", "yeah", "yes", "hey", "hi", "hello",
+})
+"""Words that may precede a wake phrase without counting as the question.
+
+Whisper routinely prefixes the preroll with a throat-clear — "All right.
+Hey Jarvis..." — and that is not what the user asked.
+"""
+
+
+def strip_wake_words(text: str, phrases) -> str:
+    """Remove the wake phrase, and any filler before it, from a transcript.
+
+    The preroll in `_utterance_frames` deliberately reaches back before the
+    detection so a question begun early is not clipped. The cost is that the
+    wake phrase lands in the transcript along with whatever preceded it, and
+    all of it was being handed to the model as the question — which is why a
+    session of saying "hey jarvis" got back fifteen-second essays explaining
+    that the user appeared to be addressing a virtual assistant.
+
+    Only a *leading* run is removed, so a wake phrase inside a real sentence
+    survives: "remind me to say hey jarvis later" keeps its words. Trailing
+    `?` and `!` are preserved, because stripping them changes a question
+    into a statement and the model answers the two differently.
+    """
+    import re
+
+    spoken = [p.replace("_", " ").strip().casefold() for p in phrases if p]
+    spoken = [p for p in spoken if p]
+    if not text or not spoken:
+        return text.strip()
+
+    patterns = [
+        r"\b" + r"[\s,.!?-]+".join(re.escape(w) for w in phrase.split()) + r"\b"
+        for phrase in spoken
+    ]
+
+    remaining = text
+    while True:
+        cut = None
+        for pattern in patterns:
+            match = re.search(pattern, remaining, re.IGNORECASE)
+            if not match:
+                continue
+            # Leading only: nothing but filler may come before it.
+            before = re.findall(r"[a-z0-9']+", remaining[:match.start()].lower())
+            if any(word not in FILLER for word in before):
+                continue
+            if cut is None or match.end() < cut:
+                cut = match.end()
+        if cut is None:
+            break
+        remaining = remaining[cut:]
+
+    return remaining.lstrip(" ,.!?-\t\n").rstrip(" ,-\t\n")
 
 
 SPEAKING_CEILING_S = 120.0
@@ -394,11 +463,26 @@ class VoicePipeline:
                 if spec.cancelled.is_set() or transcript.empty:
                     return
                 timer.mark("stt_done")
+
+                # The wake phrase is in there, because the preroll reaches
+                # back before the detection on purpose. It is not part of
+                # the question and must not reach the model.
+                asked = strip_wake_words(
+                    transcript.text,
+                    getattr(self._wake, "words", ("hey_jarvis",)))
+                transcript = replace(transcript, text=asked or transcript.text)
                 with self._lock:
                     if self._result is not None:
                         self._result.transcript = transcript
 
-                events = self._responder.respond(transcript, spec.cancelled)
+                if not asked:
+                    # Nothing but the wake word. Answer it directly: the
+                    # model would take seconds to say the same thing, and
+                    # what it actually said was an essay about how the user
+                    # appeared to be addressing a virtual assistant.
+                    events = iter((ACKNOWLEDGE,))
+                else:
+                    events = self._responder.respond(transcript, spec.cancelled)
                 first_token_seen = False
                 buffered: list = []
 

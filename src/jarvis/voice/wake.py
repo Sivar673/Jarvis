@@ -80,6 +80,12 @@ class OpenWakeWord:
         from openwakeword.model import Model
 
         self.threshold = threshold
+        # Kept for the transcript, not for the model. The preroll in
+        # pipeline.py deliberately includes audio from before the detection,
+        # so the wake phrase itself lands in the transcript and has to be
+        # removed before the text reaches the agent. Captured here, before
+        # the list below is handed over and rewritten into file paths.
+        self.words = list(models or ["hey_jarvis"])
         self._rearm_s = rearm_ms / 1000.0
         self._model = Model(
             # A copy: openWakeWord rewrites this list in place, swapping the

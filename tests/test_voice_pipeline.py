@@ -599,11 +599,14 @@ def test_the_speculation_thread_records_its_own_failure():
 
     p = _mute_pipeline(responder=Boom())
 
-    class Said:
-        text = "what can you do?"
-        empty = False
+    # A real Transcript, not a stand-in: the pipeline rewrites it with
+    # dataclasses.replace to strip the wake phrase, which is part of the
+    # Transcriber protocol's contract rather than defensive behaviour.
+    from jarvis.voice.stt import Transcript
 
-    p._transcriber.transcribe = lambda audio, final=False: Said()
+    said = Transcript(text="hey jarvis what can you do?", is_final=True,
+                      confidence=0.9)
+    p._transcriber.transcribe = lambda audio, final=False: said
     p._timer = TurnTimer("test-turn")
     p.ring.push_samples(np.zeros(1600, dtype=np.float32)) if hasattr(
         p.ring, "push_samples") else None
@@ -615,3 +618,100 @@ def test_the_speculation_thread_records_its_own_failure():
     assert p._speculation_error is not None, (
         "the failure was swallowed: nothing records why the turn was mute")
     assert "exploded" in str(p._speculation_error)
+
+
+# -- the wake phrase is not part of the question --------------------------
+
+def test_the_wake_phrase_is_stripped_but_a_real_sentence_is_not():
+    """The preroll reaches back before the detection, so the phrase is in
+    the transcript — and it was being handed to the model as the question.
+
+    A real session of saying "hey jarvis" got back essays explaining that
+    the user appeared to be addressing a virtual assistant. The model was
+    answering correctly; it was asked the wrong thing.
+    """
+    from jarvis.voice.pipeline import strip_wake_words
+
+    def f(text):
+        return strip_wake_words(text, ["hey_jarvis"])
+
+    # Nothing but the wake word, however many times, with Whisper's filler.
+    assert f("All right. Hey Jarvis. Hey Jarvis. Hey Jarvis.") == ""
+    assert f("Hey Jarvis!") == ""
+    assert f("hey jarvis") == ""
+
+    # The question survives, the trigger does not.
+    assert f("Hey Jarvis, what can you do?") == "what can you do?"
+    assert f("All right. Hey, Jarvis. Hey, Jarvis. What is the weather?") == (
+        "What is the weather?")
+
+    # Leading run only — a wake phrase inside a sentence is content.
+    assert f("hey jarvis remind me to say hey jarvis later") == (
+        "remind me to say hey jarvis later")
+
+    # Nothing to strip changes nothing, full stop included.
+    assert f("Turn on the lights.") == "Turn on the lights."
+
+    # Trailing ? and ! are kept: stripping them turns a question into a
+    # statement, which the model answers differently.
+    assert f("Hey Jarvis, are you there?").endswith("?")
+    assert f("Hey Jarvis, stop!").endswith("!")
+
+    # A different wake word is honoured.
+    assert strip_wake_words("Computer, status report", ["computer"]) == (
+        "status report")
+
+
+def test_a_bare_wake_word_is_answered_without_asking_the_model():
+    """"Yes?" in milliseconds, instead of seconds of generation.
+
+    Asserts the responder is never consulted, not merely that the reply is
+    short — the whole point is skipping the model, and a test that only
+    checked the text would pass while still paying for a generation.
+    """
+    from jarvis.voice.pipeline import ACKNOWLEDGE
+    from jarvis.voice.spans import TurnTimer
+    from jarvis.voice.stt import Transcript
+
+    asked = []
+
+    class Counting:
+        def respond(self, transcript, cancel):
+            asked.append(transcript.text)
+            return iter(("should not be reached",))
+
+    p = _mute_pipeline(responder=Counting())
+    p._transcriber.transcribe = lambda audio, final=False: Transcript(
+        text="All right. Hey Jarvis. Hey Jarvis.", is_final=True,
+        confidence=0.9)
+    p._timer = TurnTimer("wake-only")
+
+    p._on_speculate(endpoint=None)
+    assert p._speculation_done.wait(timeout=10.0)
+    assert p._speculation_error is None, p._speculation_error
+
+    assert asked == [], f"the model was asked anyway: {asked}"
+    spoken = " ".join(c.text for c in p._buffered_audio)
+    assert spoken == ACKNOWLEDGE, f"said {spoken!r}"
+
+
+def test_a_real_question_still_reaches_the_model_without_its_trigger():
+    """The other half: stripping must not swallow the question itself."""
+    from jarvis.voice.spans import TurnTimer
+    from jarvis.voice.stt import Transcript
+
+    asked = []
+
+    class Capturing:
+        def respond(self, transcript, cancel):
+            asked.append(transcript.text)
+            return iter(("Fine.",))
+
+    p = _mute_pipeline(responder=Capturing())
+    p._transcriber.transcribe = lambda audio, final=False: Transcript(
+        text="Hey Jarvis, what is the weather?", is_final=True, confidence=0.9)
+    p._timer = TurnTimer("real-question")
+
+    p._on_speculate(endpoint=None)
+    assert p._speculation_done.wait(timeout=10.0)
+    assert asked == ["what is the weather?"], asked
