@@ -55,6 +55,37 @@ from jarvis.settings import Settings
 from jarvis.tiers import Origin
 
 TOOL_PATTERN = re.compile(r"<tool>\s*(\{.*?\})\s*</tool>", re.S)
+
+# Debris: a tool call the model started writing into its prose and never
+# closed, or one naming a tool that does not exist. TOOL_PATTERN only
+# matches a *closed* <tool>…</tool>, so neither of these is caught by it,
+# and `_salvage_call` only rescues a reply that is a call in its entirety.
+# What is left is the common case from small local models — an answer,
+# then a blob:
+#
+#   To keep a battery healthy, charge between 20 and 80 percent.
+#   <tool>{"name": "battery_life", "args": {"percentage": "20"
+#
+# On screen that looks like a malfunction. Spoken, it is worse: the
+# synthesizer reads the punctuation out, so the user hears the assistant
+# answer and then recite JSON. There is nothing to salvage — the name is
+# invented — so the only useful thing to do with it is drop it.
+DEBRIS_PATTERNS = (
+    # An unclosed <tool> and everything after it.
+    re.compile(r"<tool>.*\Z", re.S),
+    # A bare call-shaped object, closed or not, at the end of the text.
+    re.compile(r'\{\s*"(?:name|type)"\s*:.*?"(?:args|parameters|arguments)".*\Z', re.S),
+    # The hybrid seen from llama3.1: a "parameters" key with its colon
+    # eaten, so it is not valid JSON and no parser will reject it for us.
+    re.compile(r'\{\s*"type"\s*:\s*"function".*\Z', re.S),
+)
+
+
+def strip_tool_debris(text: str) -> str:
+    """Remove unparseable tool-call wreckage from a user-visible reply."""
+    for pattern in DEBRIS_PATTERNS:
+        text = pattern.sub("", text)
+    return text.strip()
 MAX_TOOL_ROUNDS = 6
 """How many times the model may call tools before the turn ends.
 
@@ -95,6 +126,33 @@ Reading, looking around and the shell are the tools a turn reaches for when
 the question did not announce itself, and `profile.show` is here so "what do
 you know about me" is answerable without a keyword landing.
 """
+
+SPOKEN_STYLE = """
+
+## This answer will be spoken aloud, not read
+
+You are talking, not writing. The text you produce goes straight to a
+speech synthesizer and the person is standing there waiting for it.
+
+- Lead with the answer. No "Certainly", no "I'd be happy to", no
+  restating the question before answering it. They just asked it.
+- One or two sentences unless they asked for more. If the full answer is
+  long, say the short version and offer the rest: "There are four — want
+  them all?"
+- Write it the way you would say it. Contractions, plain words, ordinary
+  rhythm.
+- No markdown. No bullet points, numbered lists, headings, asterisks,
+  backticks or tables. A synthesizer either reads those out as
+  punctuation or drops them, and both are worse than a sentence.
+- No code, no file paths, no URLs read character by character. Say "I've
+  put it in your downloads folder", not the path.
+- Round numbers the way speech does: "about four hundred quid", not
+  "£412.37", unless the exact figure is the point.
+- If something failed, say what failed in one clause and what you need.
+  Don't narrate the attempt.
+
+"""
+
 
 SYSTEM_PROMPT = """You are Jarvis, a personal assistant running on the user's own computer.
 {profile}
@@ -485,6 +543,13 @@ class Agent:
             tools=self.tool_summary(user_text, provider=provider),
                                       profile=self.profile(turn),
                                       knowledge=knowledge)
+        # A spoken answer is a different artefact from a written one, and
+        # the voice is only half of sounding human. The other half is not
+        # reading a document aloud: no lists, no headings, no asterisks
+        # the synthesizer will either pronounce or swallow, and short
+        # enough that the user can interrupt.
+        if task is Task.VOICE:
+            system += SPOKEN_STYLE
         self.history.append(Message("user", user_text))
         working: list[Message] = []
 
@@ -512,7 +577,7 @@ class Agent:
                     salvaged = self._salvage_call(text)
                     if salvaged is not None:
                         calls = [salvaged]
-            visible = TOOL_PATTERN.sub("", text).strip()
+            visible = strip_tool_debris(TOOL_PATTERN.sub("", text))
             # Text that *is* a tool call is never prose. A small model that
             # cannot phrase an answer will emit the call again as bare JSON,
             # and showing that to the user as the reply is worse than showing
@@ -522,7 +587,16 @@ class Agent:
                 visible = ""
 
             if not calls:
-                result.reply = visible or text.strip()
+                # `visible or text` and not `visible or raw`: if stripping
+                # the debris emptied the reply, the raw text was *only*
+                # debris, and falling back to it would put the blob back.
+                #
+                # And if that leaves nothing at all, say so. Silence is the
+                # one outcome a voice assistant must never produce: the
+                # user is standing there waiting for a sound, and no sound
+                # is indistinguishable from the thing being broken.
+                result.reply = (visible or strip_tool_debris(text)
+                                or self._nothing_sayable())
                 self.history.append(Message("assistant", result.reply))
                 break
 
@@ -584,6 +658,14 @@ class Agent:
         emit(Step("done", round=result.rounds, ok=not result.error,
                   detail=result.error, elapsed_ms=result.elapsed_ms))
         return result
+
+    def _nothing_sayable(self) -> str:
+        """When the model produced only a malformed tool call.
+
+        Phrased as the model's failure rather than the user's, and short
+        enough to be spoken without annoying anyone on the second hearing.
+        """
+        return "Sorry — I garbled that one. Ask me again?"
 
     def _stalled_reply(self, result: "AgentTurn", why: str) -> str:
         """What to say when the model got the information but not the words.

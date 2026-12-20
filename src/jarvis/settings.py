@@ -92,6 +92,33 @@ class Settings:
     Read-only use: the brief asks for planner items and nothing else. This
     file is 0600 and gitignored; see `save`."""
 
+    voice_name: str = ""
+    """Which voice speaks. A display name ("Martha", "Rishi"), a full
+    AVSpeechSynthesisVoice identifier, or a language tag ("en-GB").
+
+    Empty means "the best one installed", which is what you want: the
+    system default is Samantha in compact quality, and picking it is the
+    single biggest reason a Mac sounds like a Mac. See voice/voices.py —
+    asking for a voice that is not installed silently returns the default
+    rather than failing, so this is resolved and verified, not trusted."""
+
+    voice_cloud: str = ""
+    """"openai", "elevenlabs", or empty for the Mac's own voices.
+
+    Off by default, and not because it is hard. Everything else here runs
+    on this machine; this sends the assistant's replies — which are about
+    your calendar, your files, your messages — to a third party. It also
+    costs the latency budget tts.py is built around: local speech is
+    ~40ms a sentence, a network round trip is several hundred, every
+    sentence. Better voice, slower start. See voice/cloudtts.py."""
+
+    voice_cloud_key: str = ""
+    """API key for `voice_cloud`. Falls back to OPENAI_API_KEY or
+    ELEVENLABS_API_KEY in the environment. This file is 0600."""
+
+    voice_cloud_voice: str = ""
+    """Vendor voice id. Empty picks the vendor's default."""
+
     autonomy: AutonomySettings = field(default_factory=AutonomySettings)
     rag: RagSettings = field(default_factory=RagSettings)
 

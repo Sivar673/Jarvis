@@ -142,7 +142,20 @@ def run_voice(cfg, settings, *, wake_words: list[str] | None = None,
     vad = SileroVAD()
     barge_vad = SileroVAD()
     stt = FasterWhisper("tiny.en", stt_model)
-    synth = AVSpeechSynthesizer()
+    synth = AVSpeechSynthesizer(voice=(settings.voice_name or "en-US")
+                                if settings is not None else "en-US")
+    if settings is not None and settings.voice_cloud:
+        from jarvis.voice.cloudtts import CloudTTS
+
+        # Wrapped, not replaced. The local synthesizer stays the fallback
+        # for every vendor failure, so a bad minute at a TTS provider
+        # makes Jarvis sound synthetic rather than makes it go silent.
+        synth = CloudTTS(synth, provider=settings.voice_cloud,
+                         api_key=settings.voice_cloud_key,
+                         voice=settings.voice_cloud_voice)
+        if synth.fell_back_because:
+            print(f"  cloud voice unavailable ({synth.fell_back_because}); "
+                  f"using the Mac's own voice", file=sys.stderr)
     print(f"ready in {time.monotonic() - started:.1f}s", file=sys.stderr)
 
     def on_step(step: Any) -> None:

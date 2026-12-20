@@ -213,6 +213,42 @@ def check_phone_app() -> Check:
 
 # -- all of it -------------------------------------------------------------
 
+def check_voice(settings=None) -> Check:
+    """Which voice speaks, and whether a better one is a download away.
+
+    OPTIONAL rather than MISSING: speech works. But every voice macOS
+    ships is `compact`, and compact is the whole reason a Mac sounds like
+    a Mac — the premium recordings are a different thing entirely, and
+    they are free and already on Apple's servers. Nobody discovers that
+    by accident, so the checklist that tells you what is not set up is
+    the right place to say it.
+    """
+    from jarvis.voice import voices
+
+    requested = getattr(settings, "voice_name", "") if settings else ""
+    chosen = voices.resolve(requested, "en-US")
+    if chosen is None:
+        return Check("Voice", OPTIONAL, "no speech voices found",
+                     "Speech is unavailable on this machine.")
+
+    detail = chosen.describe()
+    if requested and chosen.name.casefold() != requested.casefold() \
+            and chosen.identifier != requested:
+        # The silent-substitution trap, surfaced. Asking for a voice that
+        # is not installed returns the default instead of failing, so a
+        # settings file naming a missing voice would otherwise look like
+        # it had been honoured.
+        return Check("Voice", MISSING,
+                     f"{detail} — not the {requested!r} you asked for",
+                     f"{requested!r} is not installed; pick one of: "
+                     + ", ".join(v.name for v in voices.available("en")[:6]))
+
+    advice = voices.better_is_installable("en")
+    if advice:
+        return Check("Voice", OPTIONAL, detail, f"Optional: {advice}.")
+    return Check("Voice", READY, detail)
+
+
 def run_all(settings, *, root: Path | None = None,
             quick: bool = False) -> list[Check]:
     """Every check, in the order a new user hits them.
@@ -224,8 +260,9 @@ def run_all(settings, *, root: Path | None = None,
     if not quick:
         checks.append(check_microphone())
         checks.append(check_calendar())
-    checks += [check_profile(root), check_server(), check_pairing(settings),
-               check_tailscale(), check_overlay(), check_phone_app()]
+    checks += [check_profile(root), check_voice(settings), check_server(),
+               check_pairing(settings), check_tailscale(), check_overlay(),
+               check_phone_app()]
     return checks
 
 

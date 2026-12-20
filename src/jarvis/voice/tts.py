@@ -115,6 +115,9 @@ def _split_once(buffer: str) -> tuple[str | None, str]:
     return None, buffer
 
 
+_LANGUAGE_TAG = re.compile(r"[a-z]{2,3}(?:-[A-Za-z]{2,4})?")
+
+
 @dataclass
 class _Request:
     text: str
@@ -154,9 +157,42 @@ class AVSpeechSynthesizer:
     def __init__(self, voice: str = "en-US", rate: float | None = None):
         import AVFoundation
 
+        from jarvis.voice import voices as voice_catalogue
+
         self._av = AVFoundation
         self._synth = AVFoundation.AVSpeechSynthesizer.alloc().init()
-        self._voice = AVFoundation.AVSpeechSynthesisVoice.voiceWithLanguage_(voice)
+
+        # `voice` used to be passed straight to voiceWithLanguage_, which
+        # returns the *system default* for that language — Samantha in
+        # compact quality on a stock Mac, the voice everyone hears as "a
+        # computer reading". Nothing further down this file can recover
+        # from that: chunking and warm-up make speech arrive sooner, not
+        # sound better.
+        #
+        # So `voice` is now a name or an identifier as well as a language,
+        # and the catalogue picks the best installed voice rather than the
+        # default one. It verifies the identifier it gets back, because
+        # asking for a voice that is not installed silently returns the
+        # default instead of failing (see voices.py).
+        # A BCP-47-ish tag ("en", "en-US") means "best voice for this
+        # region"; anything else is a name or an identifier. Matched by
+        # shape rather than by length — a short display name like "Rishi"
+        # is not a language tag, and guessing by length said it was.
+        looks_like_language = bool(_LANGUAGE_TAG.fullmatch(voice))
+        chosen = voice_catalogue.resolve(
+            "" if looks_like_language else voice,
+            voice if looks_like_language else "en-US")
+        self.voice = chosen
+        if chosen is not None:
+            resolved = AVFoundation.AVSpeechSynthesisVoice.voiceWithIdentifier_(
+                chosen.identifier)
+            if resolved is not None and str(resolved.identifier()) == chosen.identifier:
+                self._voice = resolved
+            else:
+                self._voice = AVFoundation.AVSpeechSynthesisVoice.voiceWithLanguage_(
+                    chosen.language)
+        else:
+            self._voice = AVFoundation.AVSpeechSynthesisVoice.voiceWithLanguage_(voice)
         self._rate = rate
         self._owner = threading.get_ident()
         self._requests: queue.Queue[_Request] = queue.Queue()
