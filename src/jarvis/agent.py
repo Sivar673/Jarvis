@@ -154,6 +154,29 @@ speech synthesizer and the person is standing there waiting for it.
 """
 
 
+DEEP_READ_TIMEOUT_S = 90.0
+"""How long a DEEP turn may wait in silence before failing over.
+
+Three times the default, because the evidence says a slow answer there is
+not a broken one: gemini-helium took 40.7s to first token on a reasoning
+question it got right. DEEP is the one route with nobody waiting on it, so
+it is the one route that can afford to be patient.
+"""
+
+
+def _read_timeout_for(task) -> float:
+    """Seconds of silence to tolerate from a provider, by task.
+
+    A voice turn has someone standing there, so it fails over fast. An
+    indexing or deep turn does not.
+    """
+    from jarvis.llm.router import Task
+
+    if task is Task.DEEP:
+        return DEEP_READ_TIMEOUT_S
+    return 0.0          # provider default
+
+
 SYSTEM_PROMPT = """You are Jarvis, a personal assistant running on the user's own computer.
 
 You are not a chatbot being evaluated and not a general-purpose model
@@ -387,7 +410,7 @@ class Agent:
                          f"need and they will be listed)")
         return "\n".join(shown)
 
-    def _build_one(self, route) -> "Provider | None":
+    def _build_one(self, route, task=None) -> "Provider | None":
         """One route's provider, or None if it has no usable key.
 
         Shares the construction rules with `provider_for` rather than
@@ -416,6 +439,7 @@ class Agent:
                 extra["effort"] = route.effort
             config = replace(
                 base, name=route.provider, model=route.model, extra=extra,
+                read_timeout=_read_timeout_for(task),
                 api_key=(base.api_key
                          if route.provider == self.settings.provider else ""))
             built = build_provider(config)
@@ -449,7 +473,7 @@ class Agent:
         # More than one live candidate: wrap them so a 503 from the first
         # falls through instead of failing the turn. See FailoverProvider.
         if len(chain) > 1:
-            built = [self._build_one(r) for r in chain]
+            built = [self._build_one(r, task) for r in chain]
             usable = [b for b in built if b is not None]
             if len(usable) > 1:
                 from jarvis.llm.providers import FailoverProvider

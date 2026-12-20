@@ -727,3 +727,169 @@ def test_a_real_question_still_reaches_the_model_without_its_trigger():
     p._on_speculate(endpoint=None)
     assert p._speculation_done.wait(timeout=10.0)
     assert asked == ["what is the weather?"], asked
+
+
+def test_a_second_turn_is_not_poisoned_by_the_first_turns_speculation():
+    """Two identical turns must behave identically.
+
+    The first turn of a process worked and the next one answered with the
+    nothing-generated line, which read as a wake-word fault: "I have to say
+    hey jarvis twice." The cause was state. `_begin_turn` cleared
+    `_audio_ready` but not `_speculation_done`, so turn two started with
+    turn one's completion flag still set, and `_speak` breaks its wait the
+    moment it sees that flag — before the new answer existed.
+    """
+    from jarvis.voice.pipeline import NOTHING_GENERATED
+    from jarvis.voice.spans import TurnTimer
+    from jarvis.voice.stt import Transcript
+
+    p = _mute_pipeline(responder=type("R", (), {
+        "respond": lambda self, t, c: iter(("The answer.",))})())
+    p._transcriber.transcribe = lambda audio, final=False: Transcript(
+        text="Hey Jarvis, what is the weather?", is_final=True,
+        confidence=0.9)
+
+    said = []
+    for turn in (1, 2):
+        p._timer = TurnTimer(f"turn-{turn}")
+        p._begin_turn(position=0)
+        assert not p._speculation_done.is_set(), (
+            f"turn {turn} began with a stale completion flag")
+        p._on_speculate(endpoint=None)
+        assert p._speculation_done.wait(timeout=10.0)
+        # `_speak` clears `_result` when the turn ends, so hold the
+        # reference: it is the same object the spoken text is recorded on.
+        result = p._result
+        p._speak([])
+        said.append(result.spoken)
+
+    assert said[0] == said[1], f"turn 1 said {said[0]!r}, turn 2 {said[1]!r}"
+    for turn, text in enumerate(said, 1):
+        assert NOTHING_GENERATED not in text, f"turn {turn} gave up"
+        assert "answer" in text.lower(), f"turn {turn} lost the answer"
+
+
+def _follow_up(idle_s=300.0, speech=True):
+    """A FollowUpWindow over a VAD that answers speech/not-speech on demand."""
+    from jarvis.voice.pipeline import FollowUpWindow
+
+    class VAD:
+        def __init__(self):
+            self.speaking = speech
+            self.resets = 0
+
+        def probability(self, window):
+            return 0.9 if self.speaking else 0.01
+
+        def reset(self):
+            self.resets += 1
+
+    vad = VAD()
+    return FollowUpWindow(vad, idle_s=idle_s), vad
+
+
+def _frames(n):
+    """n frames of the pipeline's real frame size."""
+    import numpy as np
+
+    from jarvis.voice.audio import FRAME_SAMPLES, Frame
+
+    return [Frame(samples=np.zeros(FRAME_SAMPLES, dtype=np.float32), index=i)
+            for i in range(n)]
+
+
+def test_a_follow_up_needs_no_wake_word_while_the_window_is_open():
+    """Saying the wake word before every sentence is not how people talk."""
+    window, _ = _follow_up()
+
+    # Closed until something opens it: speech alone must not wake Jarvis.
+    assert not window.is_open(now=0.0)
+    assert not any(window.push(f, now=0.0) for f in _frames(40))
+
+    window.refresh(now=0.0)
+    assert window.is_open(now=0.0)
+    assert any(window.push(f, now=1.0) for f in _frames(40)), (
+        "speech inside the window did not start a turn")
+
+
+def test_the_window_lapses_after_five_idle_minutes():
+    window, vad = _follow_up(idle_s=300.0)
+    window.refresh(now=0.0)
+
+    assert window.is_open(now=299.0)
+    assert not window.is_open(now=301.0)
+
+    # Lapsed, so speech is no longer enough, and it tidies up after itself.
+    assert not any(window.push(f, now=301.0) for f in _frames(40))
+    assert vad.resets == 1, "a lapsed window left its VAD mid-utterance"
+
+
+def test_speaking_resets_the_countdown_rather_than_running_it_down():
+    """The user's requirement: the timer restarts every time they speak.
+
+    Without this a conversation dies five minutes after it began, however
+    much was said in between.
+    """
+    window, _ = _follow_up(idle_s=300.0)
+    window.refresh(now=0.0)
+
+    # Speak at 290s - just inside - and the window must reach well past 300.
+    assert any(window.push(f, now=290.0) for f in _frames(40))
+    assert window.is_open(now=500.0), "speech did not extend the window"
+    assert window.seconds_left(now=290.0) == 300.0
+
+
+def test_a_cough_is_not_a_follow_up():
+    """One VAD window is 32ms. A spurious turn is worse than a missed one."""
+    from jarvis.voice.pipeline import FOLLOW_UP_SPEECH_MS
+
+    window, vad = _follow_up()
+    window.refresh(now=0.0)
+
+    # Two windows of speech is ~64ms, well under the threshold.
+    assert not any(window.push(f, now=1.0) for f in _frames(4)), (
+        f"{FOLLOW_UP_SPEECH_MS}ms required, but a blip was enough")
+
+    # Broken-up noise must not accumulate across silence either.
+    for _ in range(10):
+        vad.speaking = True
+        got = [window.push(f, now=1.0) for f in _frames(2)]
+        vad.speaking = False
+        got += [window.push(f, now=1.0) for f in _frames(6)]
+        assert not any(got), "scattered noise accumulated into a turn"
+
+
+def test_conversation_mode_can_be_turned_off_entirely():
+    window, _ = _follow_up(idle_s=0.0)
+    assert not window.enabled
+    window.refresh(now=0.0)
+    assert not window.is_open(now=0.0), "idle_s=0 still opened a window"
+
+
+def test_jarvis_answers_to_more_than_one_name():
+    """"Hey Jarvis" is one way of addressing him, not the only one.
+
+    The acoustic detector still only fires on hey_jarvis — openWakeWord
+    ships no bare-"Jarvis" model — but whatever the transcript says, the
+    address has to come off before the question reaches the model.
+    """
+    from jarvis.voice.pipeline import ADDRESS_FORMS, strip_wake_words
+
+    def f(text):
+        return strip_wake_words(text, ADDRESS_FORMS)
+
+    for greeting in ("Hey Jarvis", "Jarvis", "Ok Jarvis", "Okay Jarvis",
+                     "Hi Jarvis", "Yo Jarvis", "Hey Jarvus", "jarvis"):
+        for sep in (", ", ". ", " "):
+            said = f"{greeting}{sep}what is the time?"
+            assert f(said) == "what is the time?", f"{said!r} -> {f(said)!r}"
+
+    # Address with nothing after it is an address, not a question.
+    for bare in ("Jarvis", "Jarvis.", "Hey Jarvis", "hey jarvis!"):
+        assert f(bare) == "", f"{bare!r} should strip to nothing"
+
+    # The name inside a sentence is part of the sentence.
+    keep = "remind me to say hey jarvis later"
+    assert f(keep) == keep
+    # And a question that never named him is untouched.
+    assert f("What is the time?") == "What is the time?"

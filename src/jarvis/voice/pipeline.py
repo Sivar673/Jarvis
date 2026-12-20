@@ -61,7 +61,12 @@ from jarvis.voice.playback import BargeInDetector, Player, PlaybackState
 from jarvis.voice.spans import Aggregate, TurnTimer
 from jarvis.voice.stt import PartialStream, Transcript
 from jarvis.voice.tts import StreamingTTS
-from jarvis.voice.vad import Endpointer, SpeculativeDispatch
+from jarvis.voice.vad import (
+    SPEECH_THRESHOLD,
+    VAD_WINDOW,
+    Endpointer,
+    SpeculativeDispatch,
+)
 
 
 class State(enum.Enum):
@@ -218,6 +223,27 @@ Hey Jarvis..." — and that is not what the user asked.
 """
 
 
+ADDRESS_FORMS = (
+    "hey_jarvis", "hi_jarvis", "ok_jarvis", "okay_jarvis", "yo_jarvis",
+    "hey_jarvus", "hey_jarvis_jarvis", "jarvis",
+)
+"""Ways of addressing Jarvis that are not part of the question.
+
+Only the *text* side. The acoustic detector still fires on hey_jarvis
+alone, because openWakeWord ships models for alexa, hey_jarvis, hey_mycroft,
+hey_rhasspy, timer and weather and nothing for a bare "Jarvis" — a real one
+needs a trained model, not a list.
+
+What this does fix is the transcript. Whisper hears "Jarvis, what's the
+time?" and "Hey Jarvis, what's the time?" and the preroll hands over
+whichever was said, so every form has to be removed before the question
+reaches the model. Order does not matter here: the stripper loops, and
+"hey", "ok" and "hi" are all in FILLER, so the bare "jarvis" pattern takes
+the greeting with it. "hey_jarvus" is not a typo — base.en mishears the
+name that way often enough to matter.
+"""
+
+
 def strip_wake_words(text: str, phrases) -> str:
     """Remove the wake phrase, and any filler before it, from a transcript.
 
@@ -291,6 +317,103 @@ NOTHING_IN_TIME = "That one took too long. Ask me again?"
 SOMETHING_BROKE = "Something went wrong on my end."
 
 
+CONVERSATION_IDLE_S = 300.0
+"""How long the microphone stays open for follow-ups after a turn ends.
+
+Saying the wake word before every sentence is not how people talk, so one
+"hey jarvis" opens a window instead of buying a single turn. Five minutes
+is the user's figure. The window is refreshed by *speech*, not by turns, so
+thinking out loud between questions keeps it open and walking away closes
+it.
+"""
+
+FOLLOW_UP_SPEECH_MS = 200.0
+"""Speech needed to treat a follow-up as addressed to Jarvis.
+
+One VAD window is 32ms and a cough clears that. This is deliberately above
+the endpointer's own rising edge: a false start here costs a whole spurious
+turn, where inside a turn it costs nothing.
+"""
+
+
+class FollowUpWindow:
+    """Keeps the microphone open for follow-up turns after a wake word.
+
+    Holds its own VAD instance rather than borrowing the endpointer's or the
+    barge detector's. Those two are stateful and are mid-utterance when this
+    one needs to be watching for the *start* of one, and sharing would make
+    the three interfere in ways that only show up in conversation.
+    """
+
+    def __init__(self, vad, idle_s: float = CONVERSATION_IDLE_S):
+        self._vad = vad
+        self._idle_s = idle_s
+        self._open_until = 0.0
+        self._speech_ms = 0.0
+        self._pending: list = []
+        self._buffered = 0
+
+    @property
+    def enabled(self) -> bool:
+        return self._idle_s > 0
+
+    def refresh(self, now: float) -> None:
+        """Start or extend the window. Called on every sign of the user."""
+        if self.enabled:
+            self._open_until = now + self._idle_s
+
+    def close(self) -> None:
+        self._open_until = 0.0
+        self._speech_ms = 0.0
+        self._pending.clear()
+        self._buffered = 0
+        self._vad.reset()
+
+    def is_open(self, now: float) -> bool:
+        return now < self._open_until
+
+    def seconds_left(self, now: float) -> float:
+        return max(0.0, self._open_until - now)
+
+    def push(self, frame, now: float) -> bool:
+        """True when the user has started speaking to a waiting Jarvis.
+
+        Returns False once the window has lapsed, having closed itself, so
+        the caller goes back to requiring the wake word without needing to
+        track the deadline too.
+        """
+        import numpy as np
+
+        if not self.is_open(now):
+            if self._open_until:
+                self.close()
+            return False
+
+        self._pending.append(frame.samples)
+        self._buffered += len(frame.samples)
+        if self._buffered < VAD_WINDOW:
+            return False
+
+        joined = np.concatenate(self._pending)
+        window = joined[:VAD_WINDOW].astype(np.float32)
+        leftover = joined[VAD_WINDOW:]
+        self._pending = [leftover] if len(leftover) else []
+        self._buffered = len(leftover)
+
+        window_ms = VAD_WINDOW * 1000 / 16_000
+        if self._vad.probability(window) >= SPEECH_THRESHOLD:
+            self._speech_ms += window_ms
+            if self._speech_ms >= FOLLOW_UP_SPEECH_MS:
+                self._speech_ms = 0.0
+                self.refresh(now)
+                return True
+        else:
+            # Only a continuous run counts: silence resets the evidence, so
+            # scattered room noise never accumulates into a turn.
+            self._speech_ms = 0.0
+        return False
+
+
 class VoicePipeline:
     def __init__(
         self,
@@ -307,6 +430,7 @@ class VoicePipeline:
         gate: VoiceApprovalGate | None = None,
         approval_vad=None,
         approval_timeout: float = 20.0,
+        conversation_idle_s: float = CONVERSATION_IDLE_S,
         executor: Callable[[object, "ToolCall"], None] | None = None,
     ):
         self._wake = wake
@@ -325,6 +449,12 @@ class VoicePipeline:
             barge_vad, self.state, on_barge_in=self.player.interrupt
         )
         self._partials = PartialStream(transcriber, interval_ms=partial_interval_ms)
+
+        # Its own VAD instance: see FollowUpWindow's docstring on why this
+        # is not the endpointer's or the barge detector's.
+        self._follow_up = FollowUpWindow(
+            type(barge_vad)() if conversation_idle_s else barge_vad,
+            idle_s=conversation_idle_s)
 
         # The approval channel. Optional so a pipeline can be built without a
         # broker for tests that are about audio, but a responder that emits a
@@ -388,9 +518,19 @@ class VoicePipeline:
         self.barge.push(frame)
 
         if not self._listening:
+            # A wake word always works. While the follow-up window is open,
+            # so does simply speaking — which is the point: "hey jarvis" buys
+            # a conversation, not one question. The wake detector still runs
+            # first, so saying it again inside the window is harmless rather
+            # than being mistaken for the question (strip_wake_words removes
+            # it either way).
             detection = self._wake.push(frame)
             if detection is not None:
+                self._follow_up.refresh(time.monotonic())
                 self._begin_turn(position)
+                return
+            if self._follow_up.push(frame, time.monotonic()):
+                self._begin_turn(position, source="follow_up")
             return
 
         self._endpointer.push(frame)
@@ -428,6 +568,15 @@ class VoicePipeline:
             self._endpointer.reset()
             self._buffered_audio = []
             self._audio_ready.clear()
+            # Every turn starts with its own speculation state. Clearing
+            # _audio_ready but not these left the previous turn's "done"
+            # flag set, and _speak breaks its wait the moment it sees that
+            # flag — so the second turn of a session gave up before its
+            # answer existed and spoke the nothing-generated line. The
+            # first turn of a process always worked, which is what made it
+            # look like a wake-word problem.
+            self._speculation_done.clear()
+            self._speculation_error = None
             self._gate_turn = None
 
     def _on_speech_start(self, frame: Frame) -> None:
@@ -480,7 +629,7 @@ class VoicePipeline:
                 # the question and must not reach the model.
                 asked = strip_wake_words(
                     transcript.text,
-                    getattr(self._wake, "words", ("hey_jarvis",)))
+                    tuple(getattr(self._wake, "words", ())) + ADDRESS_FORMS)
                 transcript = replace(transcript, text=asked or transcript.text)
                 with self._lock:
                     if self._result is not None:
@@ -614,6 +763,11 @@ class VoicePipeline:
             self._listening = False
             self.phase = State.IDLE
             self._result = None
+            # Hold the microphone open for a reply. Refreshed here as well
+            # as on speech so the countdown starts when Jarvis stops
+            # talking, not when the user last spoke — otherwise a long
+            # answer eats the window it is supposed to be opening.
+            self._follow_up.refresh(time.monotonic())
         if timer:
             timer.dump()
 

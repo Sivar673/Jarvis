@@ -87,13 +87,28 @@ class ProviderConfig:
     base_url: str = ""
     temperature: float = 0.7
     max_tokens: int = 2048
+
+    read_timeout: float = 0.0
+    """Seconds to wait for the next chunk; 0 means the provider default.
+
+    This is a hang detector, not a generation budget: httpx applies it to
+    each read, so a long answer that keeps streaming never trips it. What
+    it bounds is a provider that accepts the request and then says nothing.
+
+    It has to be per-task because the honest values differ by an order of
+    magnitude. A voice turn has someone waiting, and 120s of silence is
+    indistinguishable from a crash. A DEEP turn does not: gemini-helium
+    measured 40.7s to first token on a question it answered correctly, so
+    a short ceiling there would fail over a provider that was working.
+    """
     extra: dict[str, Any] = field(default_factory=dict)
 
     def redacted(self) -> dict[str, Any]:
         """For logs and the UI. The key becomes a presence flag, not a value."""
         return {"name": self.name, "model": self.model,
                 "base_url": self.base_url, "has_api_key": bool(self.api_key),
-                "temperature": self.temperature, "max_tokens": self.max_tokens}
+                "temperature": self.temperature, "max_tokens": self.max_tokens,
+                "read_timeout": self.read_timeout}
 
 
 class Provider:

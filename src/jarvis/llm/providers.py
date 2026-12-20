@@ -30,7 +30,30 @@ from jarvis.llm.base import (
     tool_name_to_wire,
 )
 
-TIMEOUT = httpx.Timeout(connect=5.0, read=120.0, write=10.0, pool=5.0)
+READ_TIMEOUT_S = 30.0
+"""Default ceiling on silence from a provider that accepted the request.
+
+Was 120s, which predates FailoverProvider: with nothing to fall back to,
+waiting was all a turn could do. Now the chain always ends somewhere that
+answers, so a long wait buys nothing — it spends the user's patience before
+trying the thing that works. Measured: a 503 fails over in ~2s, a *hang*
+took the full two minutes.
+
+This is a hang detector, not a generation budget. httpx applies it to each
+read, so an answer that keeps streaming never trips it.
+
+Per-task overrides come from ProviderConfig.read_timeout; DEEP raises it,
+because gemini-helium's 40.7s to first token was a real measurement on a
+question it answered correctly, not a hang.
+"""
+
+TIMEOUT = httpx.Timeout(connect=5.0, read=READ_TIMEOUT_S, write=10.0, pool=5.0)
+
+
+def _timeout(config) -> httpx.Timeout:
+    """The shared timeout, or this config's own read ceiling."""
+    seconds = getattr(config, "read_timeout", 0.0) or READ_TIMEOUT_S
+    return httpx.Timeout(connect=5.0, read=seconds, write=10.0, pool=5.0)
 """Long read, short connect. Generation legitimately takes a minute on a local
 7B model; a *connection* that takes more than five seconds means nothing is
 listening and the wizard should say so rather than hang."""
@@ -190,7 +213,7 @@ class OllamaProvider(Provider):
             ]
         try:
             with httpx.stream("POST", f"{self._base}/api/chat", json=payload,
-                              timeout=TIMEOUT) as response:
+                              timeout=_timeout(self.config)) as response:
                 response.raise_for_status()
                 for line in response.iter_lines():
                     if not line.strip():
@@ -231,7 +254,7 @@ class OllamaProvider(Provider):
         try:
             response = httpx.post(f"{self._base}/api/embeddings",
                                   json={"model": model, "prompt": text},
-                                  timeout=TIMEOUT)
+                                  timeout=_timeout(self.config))
             response.raise_for_status()
         except httpx.HTTPError as exc:
             raise LLMError(f"Ollama embedding failed: {type(exc).__name__}",
@@ -284,7 +307,7 @@ class _OpenAIShaped(Provider):
         try:
             with httpx.stream("POST", f"{base}/chat/completions", json=payload,
                               headers={"Authorization": f"Bearer {key}"},
-                              timeout=TIMEOUT) as response:
+                              timeout=_timeout(self.config)) as response:
                 if response.status_code >= 400:
                     response.read()
                     # Status only. The body can echo the request, key included.
@@ -444,7 +467,7 @@ class AnthropicProvider(Provider):
             with httpx.stream("POST", f"{base}/messages", json=payload,
                               headers={"x-api-key": key,
                                        "anthropic-version": self.api_version},
-                              timeout=TIMEOUT) as response:
+                              timeout=_timeout(self.config)) as response:
                 if response.status_code >= 400:
                     response.read()
                     # Status only: the body echoes the request, and the
@@ -538,7 +561,7 @@ class GeminiProvider(Provider):
         try:
             with httpx.stream("POST", url, json=payload,
                               headers={"x-goog-api-key": key},
-                              timeout=TIMEOUT) as response:
+                              timeout=_timeout(self.config)) as response:
                 if response.status_code >= 400:
                     response.read()
                     # The body, not just the code. Google explains exactly
