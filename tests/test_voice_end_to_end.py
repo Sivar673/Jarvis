@@ -107,8 +107,16 @@ def test_a_spoken_turn_runs_end_to_end_from_frames():
     _utterance(pipeline)
 
     assert _wait_for(pipeline, 1), "no turn completed"
-    assert pipeline.asked == ["what is two plus two"], (
-        f"the model was asked {pipeline.asked!r} — the wake phrase leaked")
+
+    # Speculation is allowed to run more than once for one utterance — that
+    # is what it is for, and the pipeline counts the cancelled ones. So this
+    # asserts what every ask must look like rather than how many there were;
+    # asserting the count made the test fail about one run in six, which is
+    # a worse outcome than not testing the count at all.
+    assert pipeline.asked, "the model was never asked"
+    for asked in pipeline.asked:
+        assert asked == "what is two plus two", (
+            f"the model was asked {asked!r} — the wake phrase leaked")
     assert pipeline.results[0].spoken == "Four."
     assert pipeline.results[0].trigger == "wake_word"
     assert pipeline.test_speaker.played, "the turn was mute"
