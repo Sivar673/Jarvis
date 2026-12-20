@@ -410,6 +410,19 @@ class Agent:
                          f"need and they will be listed)")
         return "\n".join(shown)
 
+    def _retrieval_floor(self) -> float:
+        """The score floor for whichever scorer is actually running.
+
+        TF-IDF and cosine similarity do not share a scale, so one setting
+        cannot serve both: unrelated text scores 0.000 under TF-IDF and
+        0.297 under embeddings. Reading the floor that matches the mode
+        keeps a change to one from quietly breaking the other.
+        """
+        rag = self.settings.rag
+        if rag.use_embeddings:
+            return rag.min_score_embeddings
+        return rag.min_score
+
     def _build_one(self, route, task=None) -> "Provider | None":
         """One route's provider, or None if it has no usable key.
 
@@ -597,7 +610,7 @@ class Agent:
             return "", []
         hits = self.index.search(query, limit=min(self.settings.rag.top_k,
                                                   MAX_CONTEXT_CHUNKS),
-                                 min_score=self.settings.rag.min_score)
+                                 min_score=self._retrieval_floor())
         if not hits:
             return "", []
 

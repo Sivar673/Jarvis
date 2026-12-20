@@ -646,3 +646,32 @@ def test_recall_is_audited_with_what_it_returned(service, store, config):
     assert last["event"] == "memory_recall"
     assert last["found"] == 1
     assert "alice@example.com" not in json.dumps(last)
+
+
+def test_the_score_floor_follows_the_scorer_in_use():
+    """TF-IDF and cosine similarity do not share a scale.
+
+    Measured: a correct TF-IDF match scores 0.26-0.36 and unrelated text
+    scores 0.000, while under nomic-embed-text a related pair scores 0.705
+    and an *unrelated* pair still scores 0.297. One setting for both modes
+    meant 0.5 rejected every correct TF-IDF answer, and 0.02 admitted every
+    wrong embedding one.
+    """
+    from jarvis.agent import Agent
+    from jarvis.settings import RagSettings, Settings
+
+    def floor(*, use_embeddings):
+        settings = Settings(rag=RagSettings(
+            use_embeddings=use_embeddings,
+            min_score=0.02, min_score_embeddings=0.5))
+        agent = Agent.__new__(Agent)
+        agent.settings = settings
+        return agent._retrieval_floor()
+
+    assert floor(use_embeddings=False) == 0.02
+    assert floor(use_embeddings=True) == 0.5
+
+    # The floors must not be collapsed back into one another: a TF-IDF match
+    # at 0.36 has to survive, and an unrelated embedding pair at 0.297 must not.
+    assert 0.36 > floor(use_embeddings=False), "a real TF-IDF match is rejected"
+    assert 0.297 < floor(use_embeddings=True), "unrelated text is admitted"

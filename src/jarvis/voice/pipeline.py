@@ -350,6 +350,7 @@ class FollowUpWindow:
         self._idle_s = idle_s
         self._open_until = 0.0
         self._speech_ms = 0.0
+        self._paused = False
         self._pending: list = []
         self._buffered = 0
 
@@ -361,6 +362,20 @@ class FollowUpWindow:
         """Start or extend the window. Called on every sign of the user."""
         if self.enabled:
             self._open_until = now + self._idle_s
+
+    def pause(self, paused: bool) -> None:
+        """Stop listening without giving up the window.
+
+        Called while Jarvis is speaking. The deadline is deliberately left
+        alone: playback is not the user going quiet, and a long answer must
+        not spend the conversation it is part of.
+        """
+        self._paused = paused
+        if paused:
+            self._speech_ms = 0.0
+            self._pending.clear()
+            self._buffered = 0
+            self._vad.reset()
 
     def close(self) -> None:
         self._open_until = 0.0
@@ -384,6 +399,8 @@ class FollowUpWindow:
         """
         import numpy as np
 
+        if self._paused:
+            return False
         if not self.is_open(now):
             if self._open_until:
                 self.close()
@@ -431,6 +448,7 @@ class VoicePipeline:
         approval_vad=None,
         approval_timeout: float = 20.0,
         conversation_idle_s: float = CONVERSATION_IDLE_S,
+        follow_up_vad=None,
         executor: Callable[[object, "ToolCall"], None] | None = None,
     ):
         self._wake = wake
@@ -444,7 +462,8 @@ class VoicePipeline:
         self.dispatch = SpeculativeDispatch()
         self.aggregate = Aggregate()
 
-        self.player = Player(speaker, gate=self._wake.gate, state=self.state)
+        self.player = Player(speaker, gate=self._gate_listening,
+                             state=self.state)
         self.barge = BargeInDetector(
             barge_vad, self.state, on_barge_in=self.player.interrupt
         )
@@ -453,7 +472,7 @@ class VoicePipeline:
         # Its own VAD instance: see FollowUpWindow's docstring on why this
         # is not the endpointer's or the barge detector's.
         self._follow_up = FollowUpWindow(
-            type(barge_vad)() if conversation_idle_s else barge_vad,
+            follow_up_vad or type(barge_vad)(),
             idle_s=conversation_idle_s)
 
         # The approval channel. Optional so a pipeline can be built without a
@@ -535,6 +554,21 @@ class VoicePipeline:
 
         self._endpointer.push(frame)
         self._maybe_partial(frame)
+
+    def _gate_listening(self, closed: bool) -> None:
+        """Close both listeners while Jarvis is speaking, not just one.
+
+        The wake detector was gated and the follow-up window was not, which
+        was survivable only while follow-ups did not exist. Now that
+        speaking is enough to start a turn, an ungated window hears the
+        assistant's own voice through the microphone and answers it —
+        Jarvis interviewing itself, in a loop, with the user watching.
+
+        The window is paused rather than closed: a pause must not cost the
+        user the remaining minutes of their conversation.
+        """
+        self._wake.gate(closed)
+        self._follow_up.pause(closed)
 
     def trigger(self, source: str = "hotkey") -> bool:
         """Start listening without a wake word. The second ingress.

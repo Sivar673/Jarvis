@@ -58,6 +58,23 @@ class RagSettings:
     embed_model: str = "nomic-embed-text"
     top_k: int = 5
     min_score: float = 0.02
+    """Floor for TF-IDF scores, which is what runs while use_embeddings is off.
+
+    Measured on a real index: a correct match scores 0.26-0.36 and unrelated
+    text scores exactly 0.000, so TF-IDF separates cleanly and the floor only
+    has to be above zero. A floor of 0.5 here rejects every correct answer —
+    it is an embedding number, and the two scorers do not share a scale.
+    """
+
+    min_score_embeddings: float = 0.5
+    """Floor for cosine similarity, used when use_embeddings is on.
+
+    Needs to be far higher than the TF-IDF floor: measured with
+    nomic-embed-text, a related pair scores 0.705 and an *unrelated* pair
+    still scores 0.297, so anything under ~0.5 admits everything. Keeping
+    one number for both modes is what made 0.02 silently wrong for
+    embeddings and 0.5 silently wrong for TF-IDF.
+    """
     indexed_paths: list[str] = field(default_factory=list)
 
 
