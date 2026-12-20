@@ -262,7 +262,18 @@ def strip_wake_words(text: str, phrases) -> str:
             break
         remaining = remaining[cut:]
 
-    return remaining.lstrip(" ,.!?-\t\n").rstrip(" ,-\t\n")
+    remaining = remaining.lstrip(" ,.!?-\t\n").rstrip(" ,-\t\n")
+
+    # Whatever is left is only a question if it contains something to
+    # answer. The strip above is an ASCII whitelist and Whisper's silence
+    # padding is not always ASCII — an ellipsis, a middot or an
+    # ideographic full stop all survived it and were sent to the model as
+    # though the user had asked something, which came back as "I didn't
+    # get an answer for that one" instead of "Yes?". Testing for content
+    # rather than enumerating punctuation cannot be outflanked the same way.
+    if not any(c.isalnum() for c in remaining):
+        return ""
+    return remaining
 
 
 SPEAKING_CEILING_S = 120.0

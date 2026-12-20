@@ -652,6 +652,18 @@ def test_the_wake_phrase_is_stripped_but_a_real_sentence_is_not():
     # Nothing to strip changes nothing, full stop included.
     assert f("Turn on the lights.") == "Turn on the lights."
 
+    # Whisper's silence padding is not always ASCII, and an ASCII-only
+    # punctuation whitelist let an ellipsis through as a question. A live
+    # session answered "I didn't get an answer for that one" where it
+    # should have said "Yes?". Content, not a character list, decides.
+    for padding in (". . . . .", "\u2026", "\u2026\u2026\u2026", " \u00b7 \u00b7 \u00b7",
+                    "\u3002\u3002", " -- ", "!?", "\u2014\u2014"):
+        assert f("Hey Jarvis" + padding) == "", (
+            f"{padding!r} survived as a question")
+
+    # A number is content even with no letters in it.
+    assert f("Hey Jarvis 42") == "42"
+
     # Trailing ? and ! are kept: stripping them turns a question into a
     # statement, which the model answers differently.
     assert f("Hey Jarvis, are you there?").endswith("?")
