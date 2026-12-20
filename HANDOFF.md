@@ -1,7 +1,7 @@
 # Ready for your end-to-end test
 
 Overnight, 2026-12-20. Branch `phase-2`, everything pushed.
-**916 tests, three consecutive clean runs.** Server up on 8765 (pid 19787).
+**917 tests, three consecutive clean runs.** Server up on 8765 (pid 19787).
 
 ## Your four asks
 
@@ -85,24 +85,57 @@ closed, so a long answer doesn't spend the conversation it belongs to.
 - **Flakiness**: found a test failing 1 run in 6 and fixed the assertion;
   20 consecutive green after.
 
+## Second pass (you said keep testing)
+
+- **Hang, not just refusal.** A server that accepts and never answers:
+  given up on at **30.1s** against a 30s setting and **5.0s** against 5s, so
+  the setting is the whole latency of a dead provider. A FailoverProvider
+  whose head hangs answered from the local model after **4.1s**.
+- **So voice got its own tier.** 30s is wrong when someone is standing
+  there and the model normally answers in 450-870ms. VOICE and CLASSIFY now
+  10s, CHAT 30s, DEEP 90s.
+- **Listening mode on a real clock.** Speech at t+0.5/1.5/2.5/3.6s kept
+  restoring the full window, so it stayed open past its nominal life; going
+  quiet lapsed it at the deadline; a playback pause blocked turns **without**
+  spending the window.
+- **Both apps run, not just build.** iPhone and Watch launched in
+  simulators and rendered. A link with no token gives "That link did not
+  contain a token." rather than failing silently.
+- **Fixed: the Pair button was iOS system blue**, the only element on that
+  screen ignoring the palette. Now arc cyan with a dark label.
+- **Flaky test found and fixed** — one failure in six runs, then 20 green.
+
 ## Still not working, or never exercised
 
 1. **Calendar + Reminders have no access.** The one thing needing you:
    `.venv/bin/jarvis brief`, accept both dialogs.
-2. **No microphone test.** I cannot speak. Every voice result above is
+2. **The wake threshold did not take effect in your 08:2x session** — it
+   printed 0.60 while settings.json held 0.41 and the resolution
+   demonstrably returns 0.41. I could not reproduce it and stopped
+   guessing. Every launch now prints the value **and the file it came
+   from**, so your next run settles it in one line. Your two turns in that
+   session both answered, so this affects sensitivity only.
+3. **The app tells you to run `jarvis web --host 0.0.0.0`** — the exact
+   command that gave you "command not found", since the binary is at
+   `.venv/bin/jarvis`. I left the text alone because a venv path is not
+   right for everyone, but it is wrong for you. Your call.
+4. **Pairing never tested for real.** It needs your access token typed into
+   the app, and I do not put your credentials into fields. The error path
+   is tested; the success path is yours to try.
+5. **No microphone test.** I cannot speak. Every voice result above is
    synthetic frames. Tomorrow is the first real exercise.
-3. **Rotate the Gemini key** — it is in a chat transcript.
-4. **Siri intents**: the iPhone build logs `Unable to parse
+6. **Rotate the Gemini key** — it is in a chat transcript.
+7. **Siri intents**: the iPhone build logs `Unable to parse
    extract.actionsdata` from the App Intents processor and still succeeds.
    Worth a look if Siri does not see Jarvis.
-5. **Watch<->phone relay**: compiles, never run on a real pairing.
-6. **Speculation sometimes asks the model twice** for one utterance. Legal
+8. **Watch<->phone relay**: runs in the simulator now, but: compiles, never run on a real pairing.
+9. **Speculation sometimes asks the model twice** for one utterance. Legal
    by design, but it doubles the cost of that turn. Not chased.
-7. **A confident Whisper hallucination** still reaches the model. Silence
+10. **A confident Whisper hallucination** still reaches the model. Silence
    padding and high no-speech transcripts are rejected; a fluent invention
    scored as real speech is not distinguishable at that layer.
-8. **`gemini-4` family is quota-blocked** (429). Needs billing, not code.
-9. **Dead policy rules** for `git.*`, `creds.read`, `pkg.install`,
+11. **`gemini-4` family is quota-blocked** (429). Needs billing, not code.
+12. **Dead policy rules** for `git.*`, `creds.read`, `pkg.install`,
    `system.settings`.
 
 ## If tomorrow misbehaves
