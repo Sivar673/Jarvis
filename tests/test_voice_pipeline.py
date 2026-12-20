@@ -454,3 +454,164 @@ def test_the_report_names_the_over_budget_case():
     timer.mark("speech_end", last=True)
     timer.mark("first_audio_out")
     assert "OK" in timer.report()
+
+
+# -- a turn that produces no audio must still produce sound ---------------
+
+def _mute_pipeline(responder=None):
+    """A pipeline wired with doubles, for the no-audio paths only."""
+    import numpy as np
+
+    from jarvis.voice.pipeline import VoicePipeline
+    from jarvis.voice.tts import SilentSynthesizer, StreamingTTS
+    from jarvis.voice.vad import SileroVAD
+
+    class Wake:
+        """Real pipelines gate the microphone while speaking; the double
+        records the calls so playback can run without a sound card."""
+
+        def __init__(self):
+            self.gated = []
+
+        def gate(self, on):
+            self.gated.append(on)
+
+        def feed(self, frame):
+            return None
+
+    class Transcriber:
+        def transcribe(self, audio, final=False):
+            raise AssertionError("not reached in these tests")
+
+    class Speaker:
+        """Matches the Speaker protocol in playback.py: write(), not play()."""
+
+        def __init__(self):
+            self.played = []
+
+        def write(self, samples):
+            self.played.append(samples)
+
+    speaker = Speaker()
+    pipeline = VoicePipeline(
+        wake=Wake(), vad=SileroVAD(), barge_vad=SileroVAD(),
+        transcriber=Transcriber(),
+        responder=responder or (lambda *a, **k: iter(())),
+        tts=StreamingTTS(SilentSynthesizer()), speaker=speaker,
+    )
+    pipeline.test_speaker = speaker
+    return pipeline
+
+
+def test_a_turn_that_generates_nothing_still_says_something():
+    """Silence is the one outcome a voice assistant must never produce.
+
+    The user cannot tell "didn't hear me" from "thinking" from "crashed",
+    and will simply repeat themselves — which is exactly what a real session
+    did, six times, while the pipeline discarded every answer.
+    """
+    from jarvis.voice.pipeline import (NOTHING_GENERATED, NOTHING_IN_TIME,
+                                       SOMETHING_BROKE)
+
+    p = _mute_pipeline()
+
+    # Finished, with nothing to say.
+    p._speculation_done.set()
+    spoken = " ".join(c.text for c in p._say_why_there_is_nothing())
+    assert spoken == NOTHING_GENERATED
+    assert spoken, "must not be empty"
+
+    # Still running when the ceiling was reached.
+    p._speculation_done.clear()
+    assert " ".join(c.text for c in p._say_why_there_is_nothing()) == NOTHING_IN_TIME
+
+    # Failed. The line differs because the user should stop retrying.
+    p._speculation_error = RuntimeError("provider exploded")
+    assert " ".join(c.text for c in p._say_why_there_is_nothing()) == SOMETHING_BROKE
+
+
+def test_a_failed_speculation_is_recorded_rather_than_swallowed():
+    """It used to `return` bare, so the failure left no trace anywhere.
+
+    A voice session transcribed perfectly and never answered, with no error
+    on the console and nothing in the span tree that named a cause.
+    """
+    p = _mute_pipeline()
+    assert p._speculation_error is None
+
+    boom = RuntimeError("provider exploded")
+    p._speculation_error = boom
+    assert p._speculation_error is boom
+
+    # And the recorded failure is what picks the spoken line.
+    from jarvis.voice.pipeline import SOMETHING_BROKE
+    p._speculation_done.set()
+    assert " ".join(c.text for c in p._say_why_there_is_nothing()) == SOMETHING_BROKE
+
+
+def test_the_speaking_ceiling_is_above_a_real_local_generation():
+    """The bug was a flat 10s wait against a measured 28s turn.
+
+    Pinned with the measurement in the assertion message so that lowering it
+    back into the range of a real answer fails loudly rather than silently
+    dropping long replies.
+    """
+    from jarvis.voice.pipeline import SPEAKING_CEILING_S
+
+    assert SPEAKING_CEILING_S >= 60.0, (
+        "a measured llama3.1:8b voice turn takes 28s; a ceiling anywhere "
+        f"near that discards whole answers (got {SPEAKING_CEILING_S}s)")
+
+
+def test_speak_itself_emits_the_fallback_rather_than_playing_nothing():
+    """The call site, not just the helper.
+
+    Testing `_say_why_there_is_nothing` in isolation passes happily while
+    `_speak` ignores it and plays an empty list — which is the original bug
+    exactly. This drives `_speak` with no buffered audio and asserts the
+    speaker actually received samples.
+    """
+    p = _mute_pipeline()
+    p._speculation_done.set()          # finished, produced nothing
+    p._speak([])                       # no deferred effects
+
+    played = p.test_speaker.played
+    assert played, "the speaker received nothing: the turn was mute"
+    assert sum(len(s) for s in played) > 0, "played samples are empty"
+
+
+def test_the_speculation_thread_records_its_own_failure():
+    """Drives the real thread, not the recorded state.
+
+    Setting `_speculation_error` by hand tests the consumer and leaves the
+    producer unguarded — deleting the assignment in `_on_speculate` passed
+    that way. This lets a responder raise inside the thread and asserts the
+    exception is both captured and announced as finished, which is what the
+    bare `except: return` failed to do.
+    """
+    import numpy as np
+
+    from jarvis.voice.spans import TurnTimer
+
+    class Boom:
+        def respond(self, transcript, cancel):
+            raise RuntimeError("provider exploded")
+
+    p = _mute_pipeline(responder=Boom())
+
+    class Said:
+        text = "what can you do?"
+        empty = False
+
+    p._transcriber.transcribe = lambda audio, final=False: Said()
+    p._timer = TurnTimer("test-turn")
+    p.ring.push_samples(np.zeros(1600, dtype=np.float32)) if hasattr(
+        p.ring, "push_samples") else None
+
+    p._on_speculate(endpoint=None)
+    assert p._speculation_done.wait(timeout=10.0), (
+        "the thread never announced it was finished, so `_speak` can only "
+        "learn about this by timing out")
+    assert p._speculation_error is not None, (
+        "the failure was swallowed: nothing records why the turn was mute")
+    assert "exploded" in str(p._speculation_error)

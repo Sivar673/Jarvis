@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import enum
 import queue
+import sys
 import threading
 import time
 import uuid
@@ -195,6 +196,21 @@ class TurnResult:
     approvals: list = field(default_factory=list)
 
 
+SPEAKING_CEILING_S = 120.0
+"""How long to keep waiting for a speculation that is still running.
+
+Not a latency budget — the budget is enforced by speaking the first sentence
+as soon as it exists. This is only the point at which a speculation is
+treated as hung rather than slow, so it should sit far above any plausible
+generation time. A measured `llama3.1:8b` turn is 28s; the previous value
+here was 10s, which silently discarded every answer longer than that."""
+
+
+NOTHING_GENERATED = "I didn't get an answer for that one. Try me again?"
+NOTHING_IN_TIME = "That one took too long. Ask me again?"
+SOMETHING_BROKE = "Something went wrong on my end."
+
+
 class VoicePipeline:
     def __init__(
         self,
@@ -260,6 +276,8 @@ class VoicePipeline:
         self._speculation_thread: threading.Thread | None = None
         self._buffered_audio: list = []
         self._audio_ready = threading.Event()
+        self._speculation_done = threading.Event()
+        self._speculation_error: BaseException | None = None
         self._lock = threading.RLock()
         self.results: list[TurnResult] = []
 
@@ -402,12 +420,23 @@ class VoicePipeline:
                         with self._lock:
                             self._buffered_audio = list(buffered)
                         self._audio_ready.set()
-            except Exception:
-                # A failed speculation is silent by construction: nothing was
-                # played, so there is nothing for the user to notice. It is
-                # not swallowed for the developer — the span tree shows the
-                # stage that never closed.
-                return
+            except Exception as exc:  # noqa: BLE001 - recorded, not raised
+                # A failed speculation is silent *to the user* by
+                # construction: nothing was played, so there is nothing to
+                # notice. It must not be silent to the developer, and it was
+                # — this used to `return` with a comment claiming the span
+                # tree showed it, which it does not: a missing span says a
+                # stage never closed, not what went wrong. A whole class of
+                # failure in this thread was therefore invisible, and the
+                # symptom was a voice session that transcribed perfectly and
+                # never answered.
+                self._speculation_error = exc
+            finally:
+                # Unconditional: `_speak` waits on this to tell "still
+                # generating" apart from "finished with nothing to say".
+                # Without it the only signal is a timeout, which cannot
+                # distinguish a slow model from a broken one.
+                self._speculation_done.set()
 
         thread = threading.Thread(target=work, name="speculation", daemon=True)
         self._speculation_thread = thread
@@ -426,6 +455,8 @@ class VoicePipeline:
         with self._lock:
             self._buffered_audio = []
             self._audio_ready.clear()
+            self._speculation_done.clear()
+            self._speculation_error = None
             if self._result is not None:
                 self._result.cancelled_speculations += 1
                 self._result.dropped_tool_calls += dropped
@@ -452,10 +483,25 @@ class VoicePipeline:
             self._execute(effect, result)
 
         # The audio is usually already synthesized; this wait is normally
-        # a no-op, which is the entire point of speculating.
-        self._audio_ready.wait(timeout=10.0)
+        # a no-op, which is the entire point of speculating. When it is not
+        # a no-op, wait on the speculation itself rather than on a clock:
+        # this used to be a flat `wait(timeout=10.0)`, and a measured turn
+        # on llama3.1:8b takes 28s, so every slow answer was discarded in
+        # full and the turn went silent with no error anywhere.
+        deadline = time.monotonic() + SPEAKING_CEILING_S
+        while not self._audio_ready.wait(timeout=0.1):
+            if self._speculation_done.is_set():
+                break          # finished, and had nothing to say
+            if time.monotonic() > deadline:
+                break          # hung, rather than slow
         with self._lock:
             chunks = list(self._buffered_audio)
+
+        if not chunks:
+            # Silence is the one outcome a voice assistant must never
+            # produce: the user cannot tell "did not hear me" from
+            # "thinking" from "crashed", and will just say it again.
+            chunks = self._say_why_there_is_nothing()
 
         def first_audio() -> None:
             if timer:
@@ -477,6 +523,31 @@ class VoicePipeline:
             timer.dump()
 
     # -- executing a confirmed tool call ---------------------------------
+
+    def _say_why_there_is_nothing(self) -> list:
+        """Audio for a turn that produced none, so the turn is never mute.
+
+        Which line depends on how the speculation ended, because the three
+        cases want different things from the user: retry, wait, or look at
+        the logs. `_speculation_error` is the one that also needs reporting
+        to the developer — it is the failure that used to vanish entirely.
+        """
+        if self._speculation_error is not None:
+            line = SOMETHING_BROKE
+            print(f"  speculation failed: "
+                  f"{type(self._speculation_error).__name__}: "
+                  f"{self._speculation_error}", file=sys.stderr)
+        elif self._speculation_done.is_set():
+            line = NOTHING_GENERATED
+        else:
+            line = NOTHING_IN_TIME
+            print("  speculation still running at the ceiling; abandoning",
+                  file=sys.stderr)
+        try:
+            return list(self._tts.stream([line]))
+        except Exception as exc:  # noqa: BLE001 - nothing left to fall back to
+            print(f"  could not speak the fallback: {exc}", file=sys.stderr)
+            return []
 
     def _execute(self, call: ToolCall, result: TurnResult | None) -> None:
         """Authorize and run one deferred tool call. Never speculatively.

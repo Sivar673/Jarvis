@@ -166,9 +166,16 @@ def run_voice(cfg, settings, *, wake_words: list[str] | None = None,
     responder = AgentResponder(jarvis.agent, jarvis.new_turn, on_step=on_step)
 
     def on_turn(result: Any) -> None:
+        # `.text`, not the Transcript itself: formatting the dataclass
+        # printed its whole repr — confidence, audio_ms, no_speech_prob —
+        # on every line of a voice session.
         said = getattr(result, "transcript", "")
-        if said:
-            print(f"you: {said}", file=sys.stderr)
+        text = getattr(said, "text", said)
+        if text:
+            print(f"you: {text}", file=sys.stderr)
+        spoken = getattr(result, "spoken", "")
+        if spoken:
+            print(f"jarvis: {spoken}", file=sys.stderr)
 
     pipeline = VoicePipeline(
         wake=wake, vad=vad, barge_vad=barge_vad, transcriber=stt,
