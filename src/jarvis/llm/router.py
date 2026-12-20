@@ -119,9 +119,20 @@ _OPENAI_SHAPED: dict[Task, str] = {
 # Pinned, never aliased: `gemini-flash-latest` and `gemini-pro-latest` both
 # exist and both would change the model under a running assistant with
 # nobody deciding to. Non-preview only: a `-preview` id can be withdrawn.
+# The pro-class ids this account cannot actually use, checked rather than
+# assumed: gemini-4-carbon, gemini-4-neon and gemini-3.1-pro-preview all
+# return HTTP 429 "exceeded your current quota" on the free tier,
+# gemini-4-argon is retired (404, redirects to carbon), gemini-4-hydrogen
+# is 503. A table naming any of them would route every turn into an error.
+#
+# On two reasoning probes the cheapest usable model matched the others
+# exactly — bat-and-ball 0.05 and Monday+72h Thursday, both correct — at
+# 454ms against 3049ms for gemini-helium, which also spiked to 40s on the
+# second. Two probes are not a quality benchmark, so DEEP keeps the
+# stronger model: it is the route that is explicitly not latency-bound.
 GEMINI_FAST = "gemini-3.1-flash-lite"
-GEMINI_CHAT = "gemini-3.5-flash-lite"
-GEMINI_DEEP = "gemini-3.6-flash"
+GEMINI_CHAT = "gemini-3.1-flash-lite"
+GEMINI_DEEP = "gemini-helium"
 
 _GEMINI: dict[Task, str] = {
     # Latency-bound: the user is waiting for sound.
