@@ -154,6 +154,16 @@ speech synthesizer and the person is standing there waiting for it.
 """
 
 
+VOICE_READ_TIMEOUT_S = 10.0
+"""How long a spoken turn waits in silence before trying the next provider.
+
+Measured against the model it actually uses: gemini-3.1-flash-lite answers a
+whole voice turn in 450-870ms, so ten seconds is more than ten times the
+observed worst case and still fails over three times faster than the shared
+default. The person is standing in the room — this is the one route where
+waiting is itself the failure.
+"""
+
 DEEP_READ_TIMEOUT_S = 90.0
 """How long a DEEP turn may wait in silence before failing over.
 
@@ -174,6 +184,8 @@ def _read_timeout_for(task) -> float:
 
     if task is Task.DEEP:
         return DEEP_READ_TIMEOUT_S
+    if task in (Task.VOICE, Task.CLASSIFY):
+        return VOICE_READ_TIMEOUT_S
     return 0.0          # provider default
 
 

@@ -429,3 +429,40 @@ def test_the_chain_always_ends_somewhere_local():
             assert chain, f"{task.value} with {keys} has no route at all"
             assert chain[-1].provider == "ollama", (
                 f"{task.value} with {keys} ends at {chain[-1].provider}")
+
+
+def test_each_task_waits_as_long_as_its_user_can_stand():
+    """A hang costs what the task can afford, not one number for all.
+
+    Measured: a hanging provider is given up on at exactly the configured
+    read timeout (30.1s observed against a 30s setting, 5.0s against 5s),
+    and failover then answers. So this number is the whole latency of a dead
+    provider, and it has to differ by route — gemini-3.1-flash-lite answers
+    a voice turn in 450-870ms with someone standing there, while
+    gemini-helium took 40.7s to first token on a DEEP question it got right.
+    """
+    from jarvis.agent import (
+        DEEP_READ_TIMEOUT_S,
+        VOICE_READ_TIMEOUT_S,
+        _read_timeout_for,
+    )
+    from jarvis.llm.providers import READ_TIMEOUT_S
+    from jarvis.llm.router import Task
+
+    def seconds(task):
+        return _read_timeout_for(task) or READ_TIMEOUT_S
+
+    # Someone is waiting: fail over fast.
+    assert seconds(Task.VOICE) == VOICE_READ_TIMEOUT_S == 10.0
+    assert seconds(Task.CLASSIFY) == VOICE_READ_TIMEOUT_S
+
+    # Nobody is waiting, and a slow answer there is not a broken one.
+    assert seconds(Task.DEEP) == DEEP_READ_TIMEOUT_S == 90.0
+
+    # The ordering is the point, and the old flat 120s is gone.
+    assert seconds(Task.VOICE) < seconds(Task.CHAT) < seconds(Task.DEEP)
+    assert max(seconds(t) for t in Task) <= 90.0, "a route can still hang for 120s"
+
+    # Voice must stay well above the measured worst case, or a working
+    # provider gets abandoned mid-answer.
+    assert seconds(Task.VOICE) > 0.87 * 5, "too tight for a slow but live turn"
