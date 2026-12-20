@@ -145,9 +145,19 @@ def run_voice(cfg, settings, *, wake_words: list[str] | None = None,
     wake = OpenWakeWord(
         words, threshold=threshold,
         report=lambda line: print(f"  {line}", file=sys.stderr))
-    if threshold != DEFAULT_THRESHOLD:
-        print(f"wake threshold {threshold:.2f} "
-              f"(default {DEFAULT_THRESHOLD:.2f})", file=sys.stderr)
+    # Printed every time, not only when it differs from the default. A
+    # session reported threshold 0.60 while the settings file plainly held
+    # 0.41 and the resolution above demonstrably returned 0.41, which is
+    # not a thing anyone can debug from the outside. Saying where the
+    # number came from, and from which file, turns a contradiction into a
+    # fact on the next run.
+    if wake_threshold:
+        origin = "--wake-threshold"
+    elif getattr(settings, "wake_threshold", 0.0):
+        origin = f"settings.json ({getattr(settings, 'path', '?')})"
+    else:
+        origin = "built-in default"
+    print(f"wake threshold {threshold:.2f} from {origin}", file=sys.stderr)
     vad = SileroVAD()
     barge_vad = SileroVAD()
     stt = FasterWhisper("tiny.en", stt_model)
