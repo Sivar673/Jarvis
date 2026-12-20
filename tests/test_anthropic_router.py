@@ -292,3 +292,140 @@ def test_local_needs_no_key_to_be_chosen_by_preference():
         "local was degraded into rather than chosen: the local provider "
         f"needs no key and nothing was skipped — {route.why!r}")
     assert r.route(Task.CHAT).provider == "anthropic"
+
+
+def test_gemini_ids_are_pinned_and_not_retired():
+    """The id that shipped here before, gemini-2.0-flash, was retired.
+
+    Nothing had ever routed to Gemini, so the first real request 404'd. Two
+    properties keep that from recurring: the ids are pinned rather than
+    aliased, and they are not preview.
+    """
+    from jarvis.llm.router import _GEMINI
+
+    for task, model in _GEMINI.items():
+        assert not model.endswith("-latest"), (
+            f"{task.value} uses the alias {model!r}; an alias changes the "
+            "model under a running assistant with nobody deciding to")
+        assert "preview" not in model, (
+            f"{task.value} uses the preview id {model!r}, which can be "
+            "withdrawn without notice")
+        assert not model.startswith("gemini-2.0"), (
+            f"{task.value} uses {model!r}, which is retired and returns 404")
+        assert model.startswith("gemini-"), f"{model!r} is not a Gemini id"
+
+
+# -- runtime failover, not just missing keys ------------------------------
+
+def _chunks(*texts):
+    from jarvis.llm.base import Chunk
+    return [Chunk(text=t) for t in texts]
+
+
+class _Fails:
+    """Raises before saying anything."""
+
+    name = "flaky"
+    supports_tools = False
+    config = None
+
+    def __init__(self, message="503 high demand"):
+        self.message = message
+        self.calls = 0
+
+    def available(self):
+        return True, "key present"
+
+    def generate(self, messages, tools=None):
+        self.calls += 1
+        raise RuntimeError(self.message)
+        yield  # pragma: no cover - generator marker
+
+
+class _Works:
+    name = "solid"
+    supports_tools = False
+    config = None
+
+    def __init__(self, *texts):
+        self.texts = texts or ("fine",)
+        self.calls = 0
+
+    def available(self):
+        return True, "key present"
+
+    def generate(self, messages, tools=None):
+        self.calls += 1
+        yield from _chunks(*self.texts)
+
+
+def test_a_busy_model_falls_through_to_the_next_provider():
+    """A valid key is not a promise of an answer.
+
+    gemini-3.8-flash returns 503 "experiencing high demand" with a perfectly
+    good key, and before this the turn simply failed — the preference list
+    only ever covered a missing key, never a provider that was there and
+    declined.
+    """
+    from jarvis.llm.providers import FailoverProvider
+
+    busy, spare = _Fails(), _Works("the answer")
+    out = "".join(c.text for c in FailoverProvider([busy, spare]).generate([]))
+
+    assert out == "the answer"
+    assert busy.calls == 1 and spare.calls == 1
+
+
+def test_failover_stops_once_the_answer_has_started():
+    """Switching mid-reply would splice two answers together.
+
+    The user would hear the first half of one and the whole of another,
+    which is worse than a truncated reply. So a failure after the first
+    token is raised rather than recovered.
+    """
+    import pytest
+
+    from jarvis.llm.base import Chunk
+    from jarvis.llm.providers import FailoverProvider
+
+    class HalfWay:
+        name, supports_tools, config = "halfway", False, None
+
+        def available(self):
+            return True, ""
+
+        def generate(self, messages, tools=None):
+            yield Chunk(text="the first half")
+            raise RuntimeError("died mid-stream")
+
+    spare = _Works("a whole different answer")
+    chain = FailoverProvider([HalfWay(), spare])
+
+    got = ""
+    with pytest.raises(RuntimeError, match="mid-stream"):
+        for chunk in chain.generate([]):
+            got += chunk.text
+
+    assert got == "the first half"
+    assert spare.calls == 0, "the reply would have been spliced"
+
+
+def test_the_last_error_surfaces_when_everything_fails():
+    import pytest
+
+    from jarvis.llm.providers import FailoverProvider
+
+    chain = FailoverProvider([_Fails("first down"), _Fails("last down")])
+    with pytest.raises(RuntimeError, match="last down"):
+        list(chain.generate([]))
+    assert [name for name, _ in chain.attempts] == ["flaky", "flaky"]
+
+
+def test_the_chain_always_ends_somewhere_local():
+    """There must always be one more thing to try."""
+    for keys in (frozenset(), frozenset({"gemini"}), frozenset({"anthropic"})):
+        for task in (Task.VOICE, Task.CHAT, Task.DEEP, Task.CLASSIFY):
+            chain = Router(available=keys).chain(task)
+            assert chain, f"{task.value} with {keys} has no route at all"
+            assert chain[-1].provider == "ollama", (
+                f"{task.value} with {keys} ends at {chain[-1].provider}")

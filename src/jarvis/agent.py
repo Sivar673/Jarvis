@@ -365,6 +365,43 @@ class Agent:
                          f"need and they will be listed)")
         return "\n".join(shown)
 
+    def _build_one(self, route) -> "Provider | None":
+        """One route's provider, or None if it has no usable key.
+
+        Shares the construction rules with `provider_for` rather than
+        duplicating them — notably that another provider's key is not in
+        settings, which has room for exactly one.
+        """
+        # The fallback route *is* the configured provider, by construction
+        # in router.py — so reuse the instance rather than building a second
+        # one. Callers compare identity ("degraded to the configured
+        # provider"), and a duplicate would also pay a fresh connection
+        # setup for a client that already exists.
+        #
+        # Matched on the router's fallback_model rather than
+        # settings.model, which is frequently unset while the router still
+        # carries a concrete default. INDEX is unaffected: it routes to
+        # local_embed_model, a different model, so it still gets its own
+        # provider rather than collapsing onto the chat one.
+        if (self.router is not None
+                and route.provider == self.settings.provider
+                and route.model == self.router.fallback_model):
+            return self.provider
+        try:
+            base = self.settings.provider_config()
+            extra = dict(base.extra or {})
+            if route.effort:
+                extra["effort"] = route.effort
+            config = replace(
+                base, name=route.provider, model=route.model, extra=extra,
+                api_key=(base.api_key
+                         if route.provider == self.settings.provider else ""))
+            built = build_provider(config)
+            ok, _why = built.available()
+            return built if ok else None
+        except Exception:                                    # noqa: BLE001
+            return None
+
     def provider_for(self, task: "Task | None") -> Provider:
         """The provider this turn should use.
 
@@ -381,10 +418,27 @@ class Agent:
         if task is None or self.router is None:
             return self.provider
 
-        route = self.router.route(task)
-        key = (route.provider, route.model, route.effort or "")
+        chain = self.router.chain(task)
+        route = chain[0]
+        key = tuple((r.provider, r.model, r.effort or "") for r in chain)
         if key in self._routed:
             return self._routed[key]
+
+        # More than one live candidate: wrap them so a 503 from the first
+        # falls through instead of failing the turn. See FailoverProvider.
+        if len(chain) > 1:
+            built = [self._build_one(r) for r in chain]
+            usable = [b for b in built if b is not None]
+            if len(usable) > 1:
+                from jarvis.llm.providers import FailoverProvider
+
+                self._routed[key] = FailoverProvider(usable)
+                return self._routed[key]
+            if usable:
+                self._routed[key] = usable[0]
+                return usable[0]
+            self._routed[key] = self.provider
+            return self.provider
 
         try:
             base = self.settings.provider_config()

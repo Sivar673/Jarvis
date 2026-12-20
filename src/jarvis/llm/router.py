@@ -97,16 +97,41 @@ _OPENAI_SHAPED: dict[Task, str] = {
     Task.CLASSIFY: "llama-3.1-8b-instant",
 }
 
-# Only the one model id this repo has actually exercised. A per-task split
-# here is a one-line change once someone verifies the current pro-tier id
-# against Google AI Studio — inventing one would route real traffic at a
-# model string nobody has checked.
+# Measured against the account, not guessed, and not chosen by version
+# number. One "Say: pong" each, December 2026:
+#
+#     gemini-3.8-flash        43936 ms   answered
+#     gemini-3.7-flash         1837 ms   HTTP 503, high demand
+#     gemini-3.6-flash        16474 ms   answered
+#     gemini-3.5-flash        25043 ms   answered
+#     gemini-2.5-flash          155 ms   HTTP 404, retired
+#     gemini-3.1-flash-lite     538 ms   answered
+#     gemini-3.5-flash-lite    2199 ms   answered
+#
+# The newest id is the slowest by eighty times: it is the one everybody is
+# calling. gemini-2.0-flash, which this table held before anything actually
+# routed to Gemini, is retired and 404s.
+#
+# These are a snapshot of someone else's load and will drift, which is why
+# FailoverProvider exists — the chain, not the pin, is what keeps a turn
+# answerable. Re-measure rather than bumping a version number.
+#
+# Pinned, never aliased: `gemini-flash-latest` and `gemini-pro-latest` both
+# exist and both would change the model under a running assistant with
+# nobody deciding to. Non-preview only: a `-preview` id can be withdrawn.
+GEMINI_FAST = "gemini-3.1-flash-lite"
+GEMINI_CHAT = "gemini-3.5-flash-lite"
+GEMINI_DEEP = "gemini-3.6-flash"
+
 _GEMINI: dict[Task, str] = {
-    Task.VOICE: "gemini-2.0-flash",
-    Task.CHAT: "gemini-2.0-flash",
-    Task.DEEP: "gemini-2.0-flash",
-    Task.CLASSIFY: "gemini-2.0-flash",
+    # Latency-bound: the user is waiting for sound.
+    Task.VOICE: GEMINI_FAST,
+    Task.CLASSIFY: GEMINI_FAST,
+    Task.CHAT: GEMINI_CHAT,
+    # Not latency-bound, so it can afford the slower, stronger one.
+    Task.DEEP: GEMINI_DEEP,
 }
+
 
 PROVIDERS = ("anthropic", "gemini", "groq", "openrouter", "ollama")
 """Every provider a preference list may name. Used to reject typos at load
@@ -190,6 +215,36 @@ class Router:
         if skipped:
             why = f"no key for {', '.join(skipped)} — {provider} instead"
         return Route(provider, model, effort, why)
+
+    def chain(self, task: Task) -> list[Route]:
+        """Every route for a task, best first, for runtime failover.
+
+        `route` answers "who should take this", which is only half the
+        question: a provider with a valid key still returns 503 when the
+        model is busy, and a preference list that stops at the first live
+        key leaves the turn to fail instead of trying the next name on it.
+        Measured on gemini-3.8-flash, which returned "This model is
+        currently experiencing high demand" with a perfectly good key.
+
+        The local provider always terminates the chain, so there is always
+        something left to try.
+        """
+        if task in self.overrides:
+            return [self.overrides[task]]
+        if task is Task.INDEX:
+            return [self.route(task)]
+
+        routes: list[Route] = []
+        skipped: list[str] = []
+        for name in (self.preferences.get(task) or DEFAULT_PREFERENCE):
+            if name != self.fallback_provider and name not in self.available:
+                skipped.append(name)
+                continue
+            routes.append(self._to(name, task, list(skipped)))
+        if not any(r.provider == self.fallback_provider for r in routes):
+            routes.append(Route(self.fallback_provider, self.fallback_model,
+                                why="last resort — running locally"))
+        return routes
 
     def explain(self) -> str:
         """Every route at once, for `jarvis status` and for arguing with."""

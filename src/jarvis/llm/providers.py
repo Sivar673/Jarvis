@@ -63,6 +63,75 @@ class EchoProvider(Provider):
         yield Chunk("", done=True)
 
 
+class FailoverProvider(Provider):
+    """Tries each provider in turn, but only before anything has been said.
+
+    A key being present does not mean a model will answer: gemini-3.8-flash
+    returns 503 "experiencing high demand" with a perfectly valid key, and
+    before this the turn simply failed. The preference list in router.py
+    already names who to try next; this is what actually tries them.
+
+    ## Why it stops failing over once text has started
+
+    Switching providers mid-reply would replay the answer from the top, so
+    the user hears the first half of one answer followed by the whole of
+    another. A failure after the first token is therefore raised, not
+    recovered: a truncated reply is bad, a spliced one is incoherent.
+
+    The last provider's error is the one that surfaces, because by then it
+    is the only one left and its message is the actionable one.
+    """
+
+    name = "failover"
+    needs_key = False
+
+    def __init__(self, providers: list[Provider]):
+        if not providers:
+            raise ValueError("FailoverProvider needs at least one provider")
+        self._providers = providers
+        self.attempts: list[tuple[str, str]] = []
+        """(provider name, error) for each one that failed, for reporting."""
+
+    @property
+    def supports_tools(self) -> bool:
+        # The first provider's answer: tool syntax is decided when the
+        # prompt is built, and a fallback cannot retroactively change it.
+        return self._providers[0].supports_tools
+
+    @property
+    def config(self):
+        """The head of the chain's config.
+
+        Callers ask a provider what model it is using, and the honest answer
+        for a chain is the one it will try first — the fallbacks exist
+        precisely because they are not expected to be reached.
+        """
+        return self._providers[0].config
+
+    def available(self) -> tuple[bool, str]:
+        for provider in self._providers:
+            ok, why = provider.available()
+            if ok:
+                return True, f"{provider.name}: {why}"
+        return False, "no provider in the chain is available"
+
+    def generate(self, messages, tools=None):
+        self.attempts = []
+        last = len(self._providers) - 1
+        for index, provider in enumerate(self._providers):
+            spoken = False
+            try:
+                for chunk in provider.generate(messages, tools):
+                    spoken = spoken or bool(chunk.text)
+                    yield chunk
+                return
+            except Exception as exc:                     # noqa: BLE001
+                self.attempts.append((provider.name, str(exc)))
+                if spoken or index == last:
+                    # Mid-stream, or nothing left to try.
+                    raise
+
+
 @register("ollama")
 class OllamaProvider(Provider):
     """A local model over HTTP. Free in the sense that matters most."""
@@ -472,8 +541,23 @@ class GeminiProvider(Provider):
                               timeout=TIMEOUT) as response:
                 if response.status_code >= 400:
                     response.read()
+                    # The body, not just the code. Google explains exactly
+                    # which model or field it objected to, and discarding
+                    # that turned a one-line diagnosis ("model X is not
+                    # found for API version v1beta") into a bare 404 that
+                    # looked like an authentication problem. The key and
+                    # the URL are never included — only the explanation.
+                    detail = ""
+                    try:
+                        body = response.json()
+                        detail = (body.get("error", {}).get("message", "")
+                                  if isinstance(body, dict) else "")
+                    except Exception:  # noqa: BLE001 - body may not be JSON
+                        detail = response.text[:300]
                     raise LLMError(
-                        f"gemini returned HTTP {response.status_code}",
+                        f"gemini returned HTTP {response.status_code}"
+                        + (f": {detail}" if detail else "")
+                        + f" (model {model!r})",
                         provider=self.name)
                 for line in response.iter_lines():
                     if not line.startswith("data:"):
