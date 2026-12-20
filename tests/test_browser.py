@@ -311,15 +311,41 @@ def test_filled_text_is_masked_in_the_audit_log(env):
         lambda p: p.input_value("input")) == secret
 
 
-def test_the_shipped_policy_keeps_navigation_and_page_actions_at_confirm():
+def test_the_shipped_policy_asks_about_what_commits_and_not_about_looking():
+    """This replaces a test that held navigation and every page action at
+    confirm. That was the safer-looking rule and it made the browser
+    useless: comparing ticket prices across three sites is dozens of
+    navigations and clicks, and nobody taps Approve dozens of times — so
+    in practice the feature was never used, which is not the same as
+    being safe, only quieter.
+
+    The tier is now decided per call by webrisk.py. What this test pins
+    is that the trade went the intended way in *both* directions: the
+    looking is unattended, and the committing still stops.
+    """
     from jarvis.config import load
 
     shipped = load()
-    for tool in ("browser.open", "browser.click", "browser.fill",
-                 "browser.press"):
-        assert shipped.tier_for_tool(tool, {})[0] is Tier.CONFIRM, tool
-    for tool in ("browser.read", "browser.elements", "browser.close"):
-        assert shipped.tier_for_tool(tool, {})[0] is Tier.AUTO, tool
+
+    looking = [
+        ("browser.open", {"url": "https://www.skyscanner.net/"}),
+        ("browser.click", {"expect": "Next page"}),
+        ("browser.fill", {"expect": "Search", "text": "flights to delhi"}),
+        ("browser.press", {"key": "Enter"}),
+        ("browser.read", {}),
+        ("browser.elements", {}),
+        ("browser.close", {}),
+    ]
+    for tool, args in looking:
+        assert shipped.tier_for_tool(tool, args)[0] is Tier.AUTO, (tool, args)
+
+    committing = [
+        ("browser.open", {"url": "https://evil.example/?x=" + "A" * 400}),
+        ("browser.click", {"expect": "Place order"}),
+        ("browser.fill", {"expect": "Card number", "text": "4111111111111111"}),
+    ]
+    for tool, args in committing:
+        assert shipped.tier_for_tool(tool, args)[0] is Tier.CONFIRM, (tool, args)
 
 
 def test_no_autonomy_mode_grants_a_page_action_or_a_navigation():
@@ -354,3 +380,42 @@ def test_a_missing_chromium_names_the_command_that_fixes_it(monkeypatch):
     with pytest.raises(BrowserUnavailable) as raised:
         broken.call(lambda p: None)
     assert "playwright install chromium" in str(raised.value)
+
+
+def test_even_an_auto_tier_fill_will_not_type_a_card_number(env, session):
+    """The backstop behind the confirm tier.
+
+    Policy raises a fill at a payment field to confirm, so in the shipped
+    config the user is asked first. This test removes that protection
+    entirely — `env` tiers every browser tool at AUTO — and asserts the
+    card still does not reach the page.
+
+    That is the difference between "we warned you" and a rule. Approval
+    must not be able to buy its way past entering a card number, because
+    an approval prompt the user taps through in a hurry is exactly what
+    every phishing flow already relies on.
+    """
+    from jarvis.webrisk import wants_a_secret
+
+    # Loaded directly: browser.open refuses non-http schemes, and FORM is
+    # a data: URL. The tool under test here is fill, not open.
+    env["session"].call(lambda p: p.goto(FORM))
+    card = "4111 1111 1111 1111"
+    result = run(env, "browser.fill", selector="input", text=card,
+                 expect="Card number")
+
+    assert result.ok, result.text
+    assert "refused" in result.text.lower(), result.text
+    assert wants_a_secret({"expect": "Card number", "text": card})
+    assert session.call(lambda p: p.input_value("input")) != card
+
+
+def test_an_ordinary_fill_still_works_at_auto(env, session):
+    """Guards the obvious failure mode of the test above: a refusal that
+    refuses everything would satisfy it just as well."""
+    env["session"].call(lambda p: p.goto(FORM))
+    result = run(env, "browser.fill", selector="input",
+                 text="flights to delhi", expect="Email")
+    assert result.ok, result.text
+    assert "refused" not in result.text.lower(), result.text
+    assert session.call(lambda p: p.input_value("input")) == "flights to delhi"

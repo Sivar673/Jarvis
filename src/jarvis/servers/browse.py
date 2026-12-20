@@ -38,6 +38,7 @@ for the same reason.
 from __future__ import annotations
 
 from jarvis.broker import Broker, Grant
+from jarvis.webrisk import wants_a_secret
 from jarvis.browser import (
     INTERACTIVE,
     BrowserSession,
@@ -248,6 +249,19 @@ def build(broker: Broker, session: BrowserSession | None = None) -> ToolServer:
         text = str(args.get("text") or "")
         if len(text) > MAX_FILL_LENGTH:
             return f"refused: {len(text)} characters is past the {MAX_FILL_LENGTH} limit"
+
+        # Refused, not escalated. Policy raises this tool to confirm when a
+        # field looks like a credential or a card (webrisk.wants_a_secret),
+        # but a tap is the wrong answer here: entering passwords, card
+        # numbers and government identifiers is not something Jarvis does
+        # at any tier, so there is nothing for the user to approve. The
+        # confirm tier is the second line; this is the first.
+        secret = wants_a_secret(args)
+        if secret:
+            return (f"refused: {secret}. Jarvis does not type credentials, "
+                    f"card numbers or government identifiers into a page — "
+                    f"fill this one in yourself.")
+
         ref = str(args.get("ref") or "").strip()
         selector = str(args.get("selector") or "").strip()
         expect = str(args.get("expect") or "").strip()

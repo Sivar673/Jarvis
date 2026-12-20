@@ -64,6 +64,31 @@ class ToolRule:
     tier: Tier
     when: dict[str, str] = field(default_factory=dict)
     note: str = ""
+    escalate: str = ""
+    """Name of a predicate in `webrisk.PREDICATES`, or empty.
+
+    When it fires, this rule's tier is raised to CONFIRM for that call.
+    It can only raise: a predicate cannot turn a confirm into an auto, so
+    the invariant in tiers.py — that adding a rule tightens and never
+    loosens — survives the addition of this field.
+
+    It exists because the browser's tools are each two different acts.
+    `browser.click` is "click the third result" and "click Place order";
+    at confirm Jarvis cannot search the web without a tap per click, and
+    at auto it clicks anything. The tier answers for the common case and
+    the predicate takes back the subset that commits something.
+    """
+
+    def effective(self, args: dict) -> tuple[Tier, str]:
+        """This rule's tier for these arguments, and why."""
+        if not self.escalate:
+            return self.tier, self.name
+        from jarvis import webrisk
+        predicate = webrisk.PREDICATES[self.escalate]
+        reason = predicate(args)
+        if not reason:
+            return self.tier, self.name
+        return Tier.strictest(self.tier, Tier.CONFIRM), f"{self.tool}: {reason}"
 
     def matches(self, tool: str, args: dict) -> bool:
         if self.tool != tool and self.tool != "*":
@@ -190,11 +215,32 @@ class PolicyConfig:
         best_rule = "default"
         for rule in self.tool_rules:
             if rule.matches(tool, args):
-                if best is None or rule.tier > best:
-                    best, best_rule = rule.tier, rule.name
+                tier, why = rule.effective(args)
+                if best is None or tier > best:
+                    best, best_rule = tier, why
         if best is None:
             return self.default_tier, f"default={self.default_tier.value}"
         return best, best_rule
+
+
+def _parse_escalate(value, path, tool: str) -> str:
+    """Resolve an `escalate = "..."` name, loudly.
+
+    An unknown name is a config error rather than a no-op. A predicate
+    that silently does not exist would read, in the file the operator
+    edits, exactly like a gate that is in place — which is the worst way
+    for a permission layer to be wrong.
+    """
+    if value is None:
+        return ""
+    from jarvis import webrisk
+    name = str(value)
+    if name not in webrisk.PREDICATES:
+        known = ", ".join(sorted(webrisk.PREDICATES))
+        raise ConfigError(
+            f"{path}: tool {tool} has escalate = {name!r}, which is not a "
+            f"known predicate. Known: {known}")
+    return name
 
 
 def _parse_tier(value: str, context: str) -> Tier:
@@ -247,6 +293,7 @@ def load(path: Path | None = None) -> PolicyConfig:
                 tier=_parse_tier(entry["tier"], f"{path}: tool {entry['tool']}"),
                 when={k: str(v) for k, v in entry.get("when", {}).items()},
                 note=entry.get("note", ""),
+                escalate=_parse_escalate(entry.get("escalate"), path, entry["tool"]),
             )
         )
 
