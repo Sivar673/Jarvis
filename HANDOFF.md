@@ -105,6 +105,22 @@ closed, so a long answer doesn't spend the conversation it belongs to.
   screen ignoring the palette. Now arc cyan with a dark label.
 - **Flaky test found and fixed** — one failure in six runs, then 20 green.
 
+## Do not test this by voice
+
+**"Jarvis, click X" does not work, and it is the model, not the plumbing.**
+Measured on a named desktop icon: `gemini-3.1-flash-lite` (VOICE, CHAT,
+CLASSIFY) proposed **0 clicks in 4 runs** — it calls `gui.inspect_tree`
+without the `app` argument, reads back the frontmost window, and honestly
+reports it cannot see the target. `gemini-helium` manages **2 in 7**, taking
+up to 83s. A request containing click/drag/scroll now routes to helium
+automatically, which turns "never" into "sometimes"; it is not a fix.
+
+The likely root cause is one line: `GeminiProvider` never sets
+`supports_tools`, so it inherits `False` and both models are handed all 46
+tools as prompt text to answer in a text protocol. Gemini has native
+function calling. Until that lands, keep GUI control out of the test plan —
+the broker, servers and adapter under it are all verified working.
+
 ## Still not working, or never exercised
 
 1. **Calendar + Reminders: granted, but only from Terminal.app.** Consent
