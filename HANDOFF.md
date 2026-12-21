@@ -107,8 +107,15 @@ closed, so a long answer doesn't spend the conversation it belongs to.
 
 ## Still not working, or never exercised
 
-1. **Calendar + Reminders have no access.** The one thing needing you:
-   `.venv/bin/jarvis brief`, accept both dialogs.
+1. **Calendar + Reminders: granted, but only from Terminal.app.** Consent
+   was recorded at 00:04 on 21 Dec for both services. macOS attaches a TCC
+   grant to the *responsible* app — the one owning the terminal — not to the
+   binary that asked. Claude's desktop app runs the hardened runtime without
+   `com.apple.security.personal-information.calendars`, so tccd refuses on
+   your behalf and never draws the dialog; from its panel the status stays
+   `notDetermined` for ever. **Launch anything that reads the calendar from
+   Terminal.app**, the long-running server included: a server started from
+   the Claude panel inherits the refusal.
 2. **The wake threshold did not take effect in your 08:2x session** — it
    printed 0.60 while settings.json held 0.41 and the resolution
    demonstrably returns 0.41. I could not reproduce it and stopped
