@@ -215,8 +215,9 @@ def agenda(*, days: int = 1, timeout: float = AGENDA_TIMEOUT
                 f"happens when the terminal's owning app runs the hardened "
                 f"runtime without the {name} entitlement — it refuses on "
                 f"your behalf before you are asked. Run `jarvis brief` from "
-                f"Terminal.app (or iTerm) once, accept the dialog, and the "
-                f"grant sticks.")
+                f"Terminal.app (or iTerm) and accept the dialog. The grant "
+                f"belongs to that terminal, not to Jarvis, so run Jarvis "
+                f"from there too — this one will keep saying this.")
         else:
             unavailable.append(
                 f"{name}: Jarvis has no access. System Settings -> Privacy & "
