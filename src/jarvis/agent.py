@@ -174,6 +174,28 @@ it is the one route that can afford to be patient.
 """
 
 
+CONTROL_WORDS = frozenset({
+    "click", "drag", "scroll", "hotkey", "keystroke", "keypress",
+})
+"""Words that mean the user wants the GUI driven, not described.
+
+Deliberately short. "type" and "press" are missing because they are far
+more common in ordinary speech than at the keyboard — "what type of file
+is this" would otherwise route a one-line question to the slow model and
+make the user wait 30s for it. A missed upgrade costs a failed GUI turn;
+a false one costs every turn containing a common word, so the asymmetry
+decides the list.
+
+Matched against whole words, so "clicked" and "scrolling" do not count:
+those are reports of what happened, not instructions to do it.
+"""
+
+
+def wants_control(text: str) -> bool:
+    """Is this a request to drive the interface?"""
+    return bool(CONTROL_WORDS & set(re.findall(r"[a-z]+", text.casefold())))
+
+
 def _read_timeout_for(task) -> float:
     """Seconds of silence to tolerate from a provider, by task.
 
@@ -182,7 +204,7 @@ def _read_timeout_for(task) -> float:
     """
     from jarvis.llm.router import Task
 
-    if task is Task.DEEP:
+    if task in (Task.DEEP, Task.CONTROL):
         return DEEP_READ_TIMEOUT_S
     if task in (Task.VOICE, Task.CLASSIFY):
         return VOICE_READ_TIMEOUT_S
@@ -653,7 +675,16 @@ class Agent:
         # Once per turn, not per round. A model that changed between tool
         # rounds would leave half a conversation written by one model and
         # half by another, with the second unable to account for the first.
-        provider = self.provider_for(task)
+        # The route is fixed for the whole turn, so a GUI request must be
+        # recognised from the text before the first call rather than when
+        # gui.* is reached — by then the weak model has already answered.
+        # Measured: gemini-3.1-flash-lite proposed 0 clicks in 4 attempts at
+        # a named desktop icon, calling gui.inspect_tree without `app` every
+        # time. gemini-helium manages it about a third of the time.
+        route_task = task
+        if task in (Task.VOICE, Task.CHAT) and wants_control(user_text):
+            route_task = Task.CONTROL
+        provider = self.provider_for(route_task)
 
         knowledge, result.citations = self.retrieve(user_text, turn)
         # A provider with native tool calling has already been handed every

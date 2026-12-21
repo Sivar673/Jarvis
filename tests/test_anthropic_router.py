@@ -466,3 +466,41 @@ def test_each_task_waits_as_long_as_its_user_can_stand():
     # Voice must stay well above the measured worst case, or a working
     # provider gets abandoned mid-answer.
     assert seconds(Task.VOICE) > 0.87 * 5, "too tight for a slow but live turn"
+
+
+def test_driving_the_gui_gets_the_model_that_can():
+    """The fast model cannot drive the interface, so a click must not use it.
+
+    Measured before this route existed: gemini-3.1-flash-lite proposed zero
+    clicks in four attempts at a named desktop icon, calling gui.inspect_tree
+    without its `app` argument every time and then correctly reporting that it
+    could not see the target. The route is fixed for a whole turn, so the
+    decision has to come from the user's words.
+    """
+    from jarvis.agent import wants_control
+    from jarvis.llm.router import Task, _ANTHROPIC, _OPENAI_SHAPED, _GEMINI
+
+    assert wants_control("click the Submit button")
+    assert wants_control("scroll down")
+    assert wants_control("drag it to the trash")
+
+    # Words common enough in speech that upgrading on them would make every
+    # ordinary turn wait for the slow model.
+    assert not wants_control("what type of file is this?")
+    assert not wants_control("press on regardless")
+    # A report of what happened is not an instruction to do it.
+    assert not wants_control("I clicked it yesterday")
+
+    # Every provider table must answer for it, or the first GUI turn on a
+    # non-Gemini provider is a KeyError instead of a click.
+    for table in (_ANTHROPIC, _OPENAI_SHAPED, _GEMINI):
+        assert Task.CONTROL in table
+
+
+def test_a_gui_turn_waits_as_long_as_a_deep_one():
+    """Driving the GUI is not latency-bound and must not use the voice budget."""
+    from jarvis.agent import _read_timeout_for, DEEP_READ_TIMEOUT_S
+    from jarvis.llm.router import Task
+
+    assert _read_timeout_for(Task.CONTROL) == DEEP_READ_TIMEOUT_S
+    assert _read_timeout_for(Task.VOICE) < DEEP_READ_TIMEOUT_S

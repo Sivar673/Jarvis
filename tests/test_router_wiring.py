@@ -146,3 +146,39 @@ def test_the_overlay_command_explains_a_missing_binary():
     source = (Path(__file__).resolve().parent.parent
               / "src" / "jarvis" / "cli.py").read_text()
     assert "cargo build --release" in source
+
+
+def test_a_spoken_request_to_click_does_not_use_the_fast_model(agent, monkeypatch):
+    """The upgrade has to happen in `respond`, not just be computable.
+
+    `wants_control` being right is worth nothing if the turn never consults
+    it: the provider is chosen once, before the first round, so a GUI
+    request that is not recognised there has already been answered by the
+    model that cannot do it. Deleting the upgrade from `respond` leaves
+    every other test in this suite passing, which is why this one exists.
+    """
+    from jarvis.agent import Agent
+    from jarvis.broker import TurnContext
+    from jarvis.device import host
+
+    used: list[str] = []
+
+    def fake_stream(self, messages, on_chunk, provider=None):
+        inner = getattr(provider, "_providers", [provider])[0]
+        used.append(inner.config.model)
+        return "done", []
+
+    monkeypatch.setattr(Agent, "_stream", fake_stream)
+    turn = TurnContext(user_present=True, device=host())
+
+    agent.respond("click the Submit button", turn, task=Task.VOICE)
+    agent.respond("what is the capital of Peru", turn, task=Task.VOICE)
+
+    assert len(used) == 2, used
+    click_model, question_model = used
+    assert click_model != question_model, (
+        f"both turns used {click_model}; the click was not upgraded")
+
+    control = agent.provider_for(Task.CONTROL)
+    expected = getattr(control, "_providers", [control])[0].config.model
+    assert click_model == expected

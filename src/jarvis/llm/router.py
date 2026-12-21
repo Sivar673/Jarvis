@@ -56,6 +56,16 @@ class Task(str, Enum):
     VOICE = "voice"
     CHAT = "chat"
     DEEP = "deep"
+    CONTROL = "control"
+    """Driving the GUI: inspect the screen, then click or type.
+
+    Its own route because it is the one task where the fast model is not
+    merely worse but unusable. Measured on `gemini-3.1-flash-lite`: asked to
+    click a named desktop icon, it called `gui.inspect_tree` without the
+    `app` argument every time (0 clicks proposed in 4 runs), read back the
+    frontmost window, and correctly reported it could not see the target.
+    `gemini-helium` proposes a click about a third of the time (2 of 7).
+    Neither is good; one is at least possible."""
     CLASSIFY = "classify"
     INDEX = "index"
 
@@ -88,6 +98,7 @@ _ANTHROPIC: dict[Task, tuple[str, str | None, str]] = {
     Task.CHAT: (OPUS, "medium", "ordinary turn"),
     Task.DEEP: (OPUS, "high", "long or agentic task — correctness over cost"),
     Task.CLASSIFY: (HAIKU, "low", "short mechanical judgement"),
+    Task.CONTROL: (OPUS, "high", "driving the GUI — the weak model cannot"),
 }
 
 _OPENAI_SHAPED: dict[Task, str] = {
@@ -95,6 +106,7 @@ _OPENAI_SHAPED: dict[Task, str] = {
     Task.CHAT: "llama-3.3-70b-versatile",
     Task.DEEP: "llama-3.3-70b-versatile",
     Task.CLASSIFY: "llama-3.1-8b-instant",
+    Task.CONTROL: "llama-3.3-70b-versatile",
 }
 
 # Measured against the account, not guessed, and not chosen by version
@@ -139,8 +151,9 @@ _GEMINI: dict[Task, str] = {
     Task.VOICE: GEMINI_FAST,
     Task.CLASSIFY: GEMINI_FAST,
     Task.CHAT: GEMINI_CHAT,
-    # Not latency-bound, so it can afford the slower, stronger one.
+    # Not latency-bound, so they can afford the slower, stronger one.
     Task.DEEP: GEMINI_DEEP,
+    Task.CONTROL: GEMINI_DEEP,
 }
 
 
