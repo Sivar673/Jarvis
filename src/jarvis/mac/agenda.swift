@@ -29,6 +29,25 @@ func ask(_ kind: EKEntityType) -> Bool {
     return gate.wait(timeout: .now() + 20) == .success && ok
 }
 
+func status(_ kind: EKEntityType) -> String {
+    // Why the answer was no, which is the whole difference between "the user
+    // said no" and "the user was never asked". `notDetermined` after a
+    // request means TCC refused to prompt — on this machine that happened
+    // because the *responsible* process (the terminal's owning app) runs the
+    // hardened runtime without com.apple.security.personal-information.*,
+    // and tccd will not draw a dialog on behalf of such a parent. Nothing
+    // about this helper can fix that; it has to be launched from somewhere
+    // else. The caller turns this into advice.
+    switch EKEventStore.authorizationStatus(for: kind).rawValue {
+    case 0: return "never-asked"
+    case 1: return "restricted"
+    case 2: return "refused"
+    case 3, 4: return "granted"
+    case 5: return "write-only"
+    default: return "unknown"
+    }
+}
+
 func iso(_ date: Date) -> String {
     let f = ISO8601DateFormatter()
     f.formatOptions = [.withInternetDateTime]
@@ -94,5 +113,6 @@ if ask(.reminder) {
 print("""
 {"events":[\(events.joined(separator: ","))],\
 "reminders":[\(reminders.joined(separator: ","))],\
-"denied":[\(denied.joined(separator: ","))]}
+"denied":[\(denied.joined(separator: ","))],\
+"status":{"calendar":"\(status(.event))","reminders":"\(status(.reminder))"}}
 """)

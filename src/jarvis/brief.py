@@ -38,7 +38,16 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 HELPER_SOURCE = Path(__file__).resolve().parent / "mac" / "agenda.swift"
-HELPER_CACHE = Path.home() / ".jarvis" / "bin" / "agenda"
+HELPER_PLIST = Path(__file__).resolve().parent / "mac" / "agenda.plist"
+HELPER_BUNDLE = Path.home() / ".jarvis" / "bin" / "Jarvis Agenda.app"
+HELPER_CACHE = HELPER_BUNDLE / "Contents" / "MacOS" / "agenda"
+"""Inside a bundle, not loose on disk.
+
+TCC attaches its answer to a bundle identity. A bare executable asking for
+calendar access is refused outright — not denied by the user, never even
+shown: the request returns false in under 200ms and the authorization status
+stays `notDetermined`, which is the system saying nobody ever asked.
+Measured both ways on this machine before the bundle went in."""
 
 AGENDA_TIMEOUT = 30.0
 """Generous, because the first run shows a permission dialog and waits for
@@ -82,7 +91,12 @@ def helper_path(*, build: bool = True) -> Path | None:
     rather than treating the day as empty.
     """
     if HELPER_CACHE.exists():
-        if HELPER_CACHE.stat().st_mtime >= HELPER_SOURCE.stat().st_mtime:
+        # The plist is an input to the build, not decoration: a binary built
+        # before it existed carries no usage description and is denied by TCC
+        # without ever prompting, so it must trigger a rebuild like the source.
+        inputs = [HELPER_SOURCE, HELPER_PLIST]
+        newest = max(f.stat().st_mtime for f in inputs if f.exists())
+        if HELPER_CACHE.stat().st_mtime >= newest:
             return HELPER_CACHE
     if not build:
         return None
@@ -92,13 +106,62 @@ def helper_path(*, build: bool = True) -> Path | None:
 
     HELPER_CACHE.parent.mkdir(parents=True, exist_ok=True)
     command = [swiftc, "swiftc"] if Path(swiftc).name == "xcrun" else [swiftc]
-    command += ["-O", "-o", str(HELPER_CACHE), str(HELPER_SOURCE)]
+    command += ["-O", "-o", str(HELPER_CACHE)]
+    if HELPER_PLIST.exists():
+        # Link the usage descriptions into the executable itself. macOS will
+        # not show a calendar or reminders dialog for a binary that does not
+        # say why it wants them; it denies the request outright instead.
+        command += ["-Xlinker", "-sectcreate", "-Xlinker", "__TEXT",
+                    "-Xlinker", "__info_plist", "-Xlinker", str(HELPER_PLIST)]
+    command += [str(HELPER_SOURCE)]
     try:
         done = subprocess.run(command, capture_output=True, timeout=120,
                               shell=False)
     except (OSError, subprocess.SubprocessError):
         return None
-    return HELPER_CACHE if done.returncode == 0 and HELPER_CACHE.exists() else None
+    if done.returncode != 0 or not HELPER_CACHE.exists():
+        return None
+    _write_bundle_plist()
+    _sign(HELPER_BUNDLE)
+    return HELPER_CACHE
+
+
+HELPER_IDENTIFIER = "com.jarvis.agenda"
+"""Must match CFBundleIdentifier in agenda.plist: TCC keys its answer on it."""
+
+
+def _write_bundle_plist() -> None:
+    """Put the usage descriptions where a bundle keeps them."""
+    target = HELPER_BUNDLE / "Contents" / "Info.plist"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if HELPER_PLIST.exists():
+        target.write_bytes(HELPER_PLIST.read_bytes())
+
+
+def _sign(bundle: Path) -> None:
+    """Re-sign so the signature covers the embedded Info.plist.
+
+    swiftc leaves a "linker-signed" ad-hoc signature, which does not hash the
+    __TEXT,__info_plist section — `codesign -dv` reports "Info.plist=not
+    bound". TCC will not read a usage description the signature does not
+    cover, so the dialog never appears and the request comes back denied with
+    the status still `notDetermined`: asked, from the caller's point of view,
+    but never asked as far as the system is concerned.
+
+    Best effort. A machine without `codesign` still gets a working binary for
+    every other purpose, and the calendar is reported unavailable as before
+    rather than the whole brief failing.
+    """
+    codesign = shutil.which("codesign")
+    if not codesign:
+        return
+    try:
+        subprocess.run(
+            [codesign, "--force", "--sign", "-",
+             "--identifier", HELPER_IDENTIFIER, str(bundle)],
+            capture_output=True, timeout=60, shell=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def agenda(*, days: int = 1, timeout: float = AGENDA_TIMEOUT
@@ -139,10 +202,25 @@ def agenda(*, days: int = 1, timeout: float = AGENDA_TIMEOUT
            for r in payload.get("reminders", [])]
 
     unavailable = []
+    status = payload.get("status") or {}
     for name in payload.get("denied", []):
-        unavailable.append(
-            f"{name}: Jarvis has no access. System Settings -> Privacy & "
-            f"Security -> {'Calendars' if name == 'calendar' else 'Reminders'}")
+        pane = "Calendars" if name == "calendar" else "Reminders"
+        if status.get(name) == "never-asked":
+            # No dialog was shown, so there is nothing in System Settings to
+            # switch on — an app that never asked is never listed. Sending
+            # the user to that pane is the unhelpful answer this build used
+            # to give, and it cost an evening to see through.
+            unavailable.append(
+                f"{name}: macOS would not show the permission dialog. This "
+                f"happens when the terminal's owning app runs the hardened "
+                f"runtime without the {name} entitlement — it refuses on "
+                f"your behalf before you are asked. Run `jarvis brief` from "
+                f"Terminal.app (or iTerm) once, accept the dialog, and the "
+                f"grant sticks.")
+        else:
+            unavailable.append(
+                f"{name}: Jarvis has no access. System Settings -> Privacy & "
+                f"Security -> {pane}")
     return events, due, unavailable
 
 

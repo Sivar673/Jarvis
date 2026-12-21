@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Linked into the agenda helper as a __TEXT,__info_plist section.
+
+  Without this the helper is a bare Mach-O executable, and TCC denies
+  `requestFullAccessToEvents` immediately rather than showing a dialog —
+  macOS requires a usage-description string before it will ask the user.
+  The symptom is not an error: it is `jarvis brief` reporting "no access"
+  having never prompted, with nothing in System Settings to switch on,
+  because an app that never asked is never listed.
+
+  CFBundleIdentifier is what TCC keys the decision on, so changing it
+  forgets any answer already given.
+-->
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>agenda</string>
+  <key>CFBundleIdentifier</key><string>com.jarvis.agenda</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>LSUIElement</key><true/>
+  <key>CFBundleName</key><string>Jarvis</string>
+  <key>NSCalendarsFullAccessUsageDescription</key>
+  <string>Jarvis reads your calendar to tell you what is on today.</string>
+  <key>NSRemindersFullAccessUsageDescription</key>
+  <string>Jarvis reads your reminders to tell you what is due today.</string>
+  <key>NSCalendarsUsageDescription</key>
+  <string>Jarvis reads your calendar to tell you what is on today.</string>
+  <key>NSRemindersUsageDescription</key>
+  <string>Jarvis reads your reminders to tell you what is due today.</string>
+</dict>
+</plist>
