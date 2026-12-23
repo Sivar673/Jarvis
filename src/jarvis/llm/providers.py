@@ -13,7 +13,7 @@ key to the component this whole system exists to contain.
 from __future__ import annotations
 
 import json
-from typing import Iterator
+from typing import Any, Iterator
 
 import httpx
 
@@ -515,12 +515,63 @@ class AnthropicProvider(Provider):
         yield Chunk("", done=True)
 
 
+# Gemini's `parameters` is an OpenAPI 3.0 Schema, not JSON Schema, and its
+# REST layer rejects a field it does not recognise with a 400 that takes the
+# whole turn down rather than ignoring the field. Measured against the live
+# API: `additionalProperties` and `$schema` are both fatal, while `title` and
+# `pattern` are accepted.
+#
+# So this is an allowlist rather than a denylist of the two that were caught.
+# A denylist would hold until some future tool spec adds `oneOf` or `$defs`,
+# and then every tool would go down together — a tool schema is not sent
+# alone. Dropping a constraint is the cheaper failure by a wide margin: the
+# broker validates arguments when the call arrives, so a looser schema costs
+# the model a hint, while an unknown keyword costs the user the turn.
+_GEMINI_SCHEMA_KEYS = frozenset({
+    "type", "format", "title", "description", "nullable", "enum", "items",
+    "properties", "required", "propertyOrdering", "default", "example",
+    "anyOf", "minimum", "maximum", "minItems", "maxItems", "minLength",
+    "maxLength", "minProperties", "maxProperties", "pattern",
+})
+
+
+def _gemini_schema(schema: Any) -> Any:
+    """Strip a JSON Schema to the subset Gemini's REST API will parse."""
+    if not isinstance(schema, dict):
+        return schema
+    out: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key not in _GEMINI_SCHEMA_KEYS:
+            continue
+        if key == "properties" and isinstance(value, dict):
+            out[key] = {k: _gemini_schema(v) for k, v in value.items()}
+        elif key == "items":
+            out[key] = _gemini_schema(value)
+        elif key == "anyOf" and isinstance(value, list):
+            out[key] = [_gemini_schema(v) for v in value]
+        else:
+            out[key] = value
+    return out
+
+
 @register("gemini")
 class GeminiProvider(Provider):
     """Google's free tier. Its own wire format, so its own class."""
 
     name = "gemini"
     needs_key = True
+    supports_tools = True
+    """Gemini has had native function calling all along; this class simply
+    never declared it, so it inherited False from `Provider` and was handed
+    all 46 tools as prompt text to answer in an invented text protocol.
+
+    What that cost, measured on a desktop-icon click against Finder: the
+    fast model proposed 0 usable calls in 4 runs and gemini-helium 2 in 7,
+    with dropped arguments, malformed `gui` calls and one run that answered
+    with pyautogui source instead of calling anything. The same probe
+    against this path produced a correct `fs.list` call on the first try
+    from the *fast* model."""
+
     help_url = "https://aistudio.google.com/apikey"
     setup_hint = "Free tier. Get a key from Google AI Studio."
 
@@ -556,6 +607,15 @@ class GeminiProvider(Provider):
         }
         if system:
             payload["systemInstruction"] = {"parts": [{"text": system}]}
+        if tools:
+            payload["tools"] = [{"functionDeclarations": [
+                {"name": tool_name_to_wire(t["name"]),
+                 "description": t.get("description", ""),
+                 "parameters": _gemini_schema(
+                     t.get("parameters")
+                     or {"type": "object", "properties": {}})}
+                for t in tools
+            ]}]
 
         url = f"{base}/models/{model}:streamGenerateContent?alt=sse"
         try:
@@ -591,6 +651,16 @@ class GeminiProvider(Provider):
                         continue
                     for candidate in frame.get("candidates", []):
                         for part in candidate.get("content", {}).get("parts", []):
+                            # A part carries one or the other, but checking
+                            # both independently costs nothing and means a
+                            # part that carried both would not lose half.
+                            call = part.get("functionCall") or {}
+                            if call.get("name"):
+                                args = call.get("args")
+                                yield Chunk("", tool_calls=(ToolCall(
+                                    name=tool_name_from_wire(call["name"]),
+                                    args=args if isinstance(args, dict) else {},
+                                ),))
                             if part.get("text"):
                                 yield Chunk(part["text"])
         except httpx.HTTPError as exc:

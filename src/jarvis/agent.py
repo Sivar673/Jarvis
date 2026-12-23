@@ -721,10 +721,11 @@ class Agent:
                 result.error = str(exc)
                 break
 
-            # Native calls win when the provider made any. The text protocol
-            # stays as the fallback for providers without function calling —
-            # `echo`, gemini for now — and for a model that describes a call
-            # in prose despite having the schema.
+            # Native calls win when the provider made any. Every provider
+            # that can reach a real model now has function calling, so the
+            # text protocol is no longer anyone's primary route: what keeps
+            # it is `echo`, and a model that describes a call in prose
+            # despite having been handed the schema, which small ones do.
             if native:
                 calls = [{"name": c.name, "args": c.args} for c in native]
             else:

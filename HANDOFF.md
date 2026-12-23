@@ -105,21 +105,42 @@ closed, so a long answer doesn't spend the conversation it belongs to.
   screen ignoring the palette. Now arc cyan with a dark label.
 - **Flaky test found and fixed** — one failure in six runs, then 20 green.
 
-## Do not test this by voice
+## GUI control by voice: fixed, and it is fast
 
-**"Jarvis, click X" does not work, and it is the model, not the plumbing.**
-Measured on a named desktop icon: `gemini-3.1-flash-lite` (VOICE, CHAT,
-CLASSIFY) proposed **0 clicks in 4 runs** — it calls `gui.inspect_tree`
-without the `app` argument, reads back the frontmost window, and honestly
-reports it cannot see the target. `gemini-helium` manages **2 in 7**, taking
-up to 83s. A request containing click/drag/scroll now routes to helium
-automatically, which turns "never" into "sometimes"; it is not a fix.
+**"Jarvis, click X" works now.** The root cause was the one line this file
+named last night: `GeminiProvider` never declared `supports_tools`, so it
+inherited `False` from `Provider` and every turn handed the model all 47
+tools as prompt text to imitate in a text protocol. Gemini has had native
+function calling the whole time.
 
-The likely root cause is one line: `GeminiProvider` never sets
-`supports_tools`, so it inherits `False` and both models are handed all 46
-tools as prompt text to answer in a text protocol. Gemini has native
-function calling. Until that lands, keep GUI control out of the test plan —
-the broker, servers and adapter under it are all verified working.
+Measured on the same prompt and the same target as last night's failures
+("Click the Macintosh HD icon on the desktop in Finder"):
+
+| | before | after |
+|---|---|---|
+| `gemini-3.1-flash-lite` proposed a usable click | **0 of 4** | **5 of 5** |
+| …and scoped `gui.inspect_tree` with `app` | 0 of 4 | 5 of 5 |
+| …median time | — | **2.1s** |
+| `gemini-helium` proposed a usable click | 2 of 7 | 3 of 5 |
+| …median time | up to 83s | 61s |
+
+The failure mode was always the same and it was never the accessibility
+tree: the model called `gui.inspect_tree` with no `app`, got the frontmost
+window, and honestly reported it could not see the target. With a real
+schema it passes `app`, reads the frame, computes the centre, and passes
+`expect` for the hit-test. Every run above did all four.
+
+**The fast model is now better at this than helium, by 30x on time and on
+accuracy** — helium twice read the Finder tree back as "a list of image
+attachments with file names and timestamps". So the CONTROL route added
+last night, which sends anything containing click/drag/scroll to helium, is
+now costing you both speed and reliability. It is still in place, because
+you asked for it explicitly; see the question at the end of this file.
+
+The click itself comes back **refused, pending approval** — `gui.click` is
+confirm-tier and the turn is tainted by the ingested profile, so the broker
+demands fresh argument-bound approval. That is D8 and D10 working, not a
+failure. In the web UI you get the approval prompt.
 
 ## Still not working, or never exercised
 
@@ -170,3 +191,14 @@ The session reports what it heard:
 and prints the best score against the gate on exit. If scores sit **above**
 the threshold and nothing fires, it is the playback gate rather than
 sensitivity — a different bug, and that number is what I would need.
+
+## One question before you test
+
+The CONTROL route sends any request containing click/drag/scroll to
+`gemini-helium`. It was the right call when the fast model could not do the
+job at all; the measurements above say it is now the wrong one — 2.1s and
+5/5 against 61s and 3/5. Removing it is a four-line revert in `agent.py`
+and `router.py`, and the tests for it come out with it.
+
+I left it in rather than quietly undoing something you asked for last
+night. Say the word and it goes.

@@ -420,3 +420,47 @@ tests pin both sides of it.
 
 The rule that keeps earning its place: run it on real data and read what it
 actually wrote.
+
+## D16 — A provider declares its own protocol, and getting that wrong is silent
+
+`GeminiProvider` never set `supports_tools`. It inherited `False` from
+`Provider`, which meant every Gemini turn — and Gemini serves voice, chat,
+classify and deep, so very nearly every turn — handed the model all 47 tools
+as prompt text and asked it to answer in a text protocol. Gemini has had
+native function calling the whole time.
+
+Nothing failed loudly. The text protocol is a real, working path, so the
+turn completed; it just completed badly. What it produced was a model
+calling `gui.inspect_tree` with no `app` argument, getting the frontmost
+window, and reporting honestly that it could not see the thing it had been
+asked to click. That reads as a broken accessibility tree. Two sessions were
+spent measuring the tree, the hit-test and the adapter — all of which were
+correct — before anyone read the provider class.
+
+On one prompt against one target, `gemini-3.1-flash-lite` went from **0
+usable clicks in 4 runs to 5 in 5, at a median of 2.1 seconds**.
+
+### What this costs, and the shape of the fix
+
+Gemini's `parameters` is an OpenAPI 3.0 Schema, not JSON Schema, and its
+REST layer rejects an unknown field with a 400 on the entire request rather
+than ignoring the field. Verified against the live API: `additionalProperties`
+and `$schema` are fatal; `title` and `pattern` are fine; lowercase type names
+and dotted function names both work.
+
+So `_gemini_schema` is an **allowlist**, not a denylist of the two keywords
+that were caught. Tool schemas are never sent alone — one spec acquiring
+`oneOf` or `$defs` later would take all 47 tools down together. Dropping an
+unrecognised constraint is the cheaper failure by a wide margin: the broker
+validates arguments when the call arrives, so a looser schema costs the
+model a hint, while an unknown keyword costs the user the turn.
+
+### The general rule
+
+A capability flag that defaults to the conservative value fails *quietly*,
+and the quiet failure looks like a defect somewhere else. Every other
+provider in `providers.py` sets `supports_tools = True` explicitly; the one
+that forgot inherited a default that was indistinguishable from a deliberate
+choice. `test_gemini_declares_that_it_has_function_calling` asserts the
+attribute on the class rather than through a call, because the class
+attribute is what the agent reads and is where the defect lived.
